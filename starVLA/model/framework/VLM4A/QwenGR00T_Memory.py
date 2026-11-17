@@ -15,16 +15,22 @@ Model into a History-Aware Policy", arXiv 2510.00695):
     "kv_cache" runs it once and feeds the moment tokens as an N-token continuation on its
     cache; "append" (+ exact_context_pass) runs a second, appended pass for the moments.
   * Every frame of the history window (data config video delta_indices, oldest first, the
-    last one is the current observation) gets its own VLM pass. The moment-token outputs of
-    all frames go through MomentMemory, a small block-causal Transformer; its rows for the
-    current frame are the memory features.
+    last one is the current observation) gets its own VLM pass, over all framework.num_views
+    cameras of that frame (images camera-major, as the car configs' video_offsets lay them out).
+    The moment-token outputs of all frames go through MomentMemory, a small block-causal
+    Transformer; its rows for the current frame are the memory features.
   * The DiT reads the memory through a residual cross-attention in each of its
     cross-attention blocks whose output projection starts at zero
     (diffusion_model_cfg.memory_cond), so a QwenGR00T checkpoint loads into this framework
     and predicts bit-identically until training moves that projection.
+  * Or, as the authors' code (github.com/myungkyuKoo/HAMLET-Isaac-GR00T): framework.memory.arch: hamlet (HamletMemory,
+    their MemoryTransformer at the VLM width: RMSNorm, RoPE over the timestep, SwiGLU, 16 heads) and
+    memory.condition: concat (the memory rows appended to the VLM tokens in the moment tokens' place and read by the
+    DiT's own VL cross-attention; diffusion_model_cfg.memory_cond off).
 
-Differences from the paper: no time-contrastive pre-stage (moment tokens start random and
-train end to end with the action loss, the official code's single-stage default); the moment
+Differences from the paper: the time-contrastive pre-stage is a separate framework
+(QwenGR00T_MomentTCL, whose checkpoint this one loads); without it the moment tokens start random and
+train end to end with the action loss, the official code's single-stage default; the moment
 tokens stay trainable while the VLM is frozen (trainer.freeze_modules: qwen_vl_interface);
 past frames get gradient only with memory.past_moment_grad (the official code always does).
 
@@ -56,23 +62,27 @@ from starVLA.model.tools import FRAMEWORK_REGISTRY
 from starVLA.training.trainer_utils.trainer_tools import resize_images
 
 
-def _gdn_continue_forward(self, hidden_states, cache_params=None, attention_mask=None):
-    """Qwen3.5 GatedDeltaNet over a multi-token continuation of a cached prefix.
+def _gdn_continue_forward(self, hidden_states, cache_params=None, cache_position=None, attention_mask=None, **kwargs):
+    """Qwen3.5 GatedDeltaNet (transformers 5.3 Qwen3_5DynamicCache) over a multi-token continuation of a cached prefix.
 
     HF only resumes from the cache for single-token decoding; a longer input restarts from a zero
-    state. This is HF's forward with the cached conv inputs and recurrent state as the starting
-    point. The continuation tokens are all valid (no padding), so attention_mask is not needed.
+    state. This is HF's forward with the cached conv inputs (cache_params.conv_states[layer]: the last
+    conv_kernel_size inputs of the prefill) and recurrent state (cache_params.recurrent_states[layer]) as the
+    starting point. The continuation tokens are all valid (no padding), so attention_mask is not needed (HF passes
+    None for a cached forward anyway). The cache is left as the prefill wrote it (it is discarded afterwards).
     """
-    if cache_params is None or not cache_params.has_previous_state(self.layer_idx):
+    conv_state = cache_params.conv_states[self.layer_idx] if cache_params is not None else None
+    recurrent_state = cache_params.recurrent_states[self.layer_idx] if cache_params is not None else None
+    if conv_state is None or recurrent_state is None:
         raise RuntimeError("moment continuation needs the prefill cache (gradient checkpointing drops it)")
     assert self.activation == "silu", self.activation
-    layer_cache = cache_params.layers[self.layer_idx]
+    assert conv_state.shape[-1] == self.conv_kernel_size, (conv_state.shape, self.conv_kernel_size)
     batch_size, seq_len, _ = hidden_states.shape
 
     # depthwise causal conv over [last K cached inputs, new inputs]; output i covers conv_in[i : i + K],
     # so outputs 1..seq_len belong to the new tokens
     mixed_qkv = self.in_proj_qkv(hidden_states).transpose(1, 2)
-    conv_in = torch.cat([layer_cache.conv_states.to(mixed_qkv.dtype), mixed_qkv], dim=-1)
+    conv_in = torch.cat([conv_state.to(mixed_qkv.dtype), mixed_qkv], dim=-1)
     mixed_qkv = F.silu(F.conv1d(conv_in, self.conv1d.weight, self.conv1d.bias, groups=conv_in.shape[1])[..., 1:])
     mixed_qkv = mixed_qkv.transpose(1, 2)
     query, key, value = torch.split(mixed_qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
@@ -87,7 +97,7 @@ def _gdn_continue_forward(self, hidden_states, cache_params=None, attention_mask
         key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 
     core_attn_out, _ = self.chunk_gated_delta_rule(
-        query, key, value, g=g, beta=beta, initial_state=layer_cache.recurrent_states,
+        query, key, value, g=g, beta=beta, initial_state=recurrent_state,
         output_final_state=False, use_qk_l2norm_in_kernel=True,
     )
     core_attn_out = self.norm(core_attn_out.reshape(-1, self.head_v_dim), z.reshape(-1, self.head_v_dim))
@@ -139,28 +149,129 @@ class MomentMemory(nn.Module):
         return self.out_norm(x[:, -n:])
 
 
+class _RMSNorm(nn.Module):
+    def __init__(self, dim, eps=1e-5):
+        super().__init__()
+        self.eps, self.weight = eps, nn.Parameter(torch.ones(dim))
+
+    def forward(self, x):
+        return self.weight * (x.float() * torch.rsqrt(x.float().pow(2).mean(-1, keepdim=True) + self.eps)).to(x.dtype)
+
+
+class _HamletBlock(nn.Module):
+    """Pre-norm: RMSNorm -> bias-free multi-head attention with RoPE on q / k; RMSNorm -> SwiGLU (no bias)."""
+
+    def __init__(self, dim, num_heads, ffn_mult, eps):
+        super().__init__()
+        self.h, self.hd = num_heads, dim // num_heads
+        self.norm1, self.norm2 = _RMSNorm(dim, eps), _RMSNorm(dim, eps)
+        self.q, self.k, self.v, self.o = (nn.Linear(dim, dim, bias=False) for _ in range(4))
+        self.gate, self.up = nn.Linear(dim, ffn_mult * dim, bias=False), nn.Linear(dim, ffn_mult * dim, bias=False)
+        self.down = nn.Linear(ffn_mult * dim, dim, bias=False)
+
+    @staticmethod
+    def _rope(x, cos, sin):  # rotate-half RoPE over the head dim
+        x1, x2 = x.chunk(2, dim=-1)
+        return x * cos + torch.cat([-x2, x1], -1) * sin
+
+    def forward(self, x, cos, sin, mask):
+        b, l, d = x.shape
+        y = self.norm1(x)
+        q, k, v = (f(y).view(b, l, self.h, self.hd).transpose(1, 2) for f in (self.q, self.k, self.v))
+        q, k = self._rope(q, cos, sin), self._rope(k, cos, sin)
+        a = F.scaled_dot_product_attention(q, k, v, attn_mask=mask)
+        x = x + self.o(a.transpose(1, 2).reshape(b, l, d))
+        y = self.norm2(x)
+        return x + self.down(F.silu(self.gate(y)) * self.up(y))
+
+
+class HamletMemory(nn.Module):
+    """The official HAMLET memory (github.com/myungkyuKoo/HAMLET-Isaac-GR00T, gr00t/model/modules/memory.py,
+    MemoryTransformer) plus the moment tokens it reads: a block-causal Transformer at the VLM width (no in / out
+    projection) over [history x N] moment outputs, oldest first; num_layers pre-norm blocks (RMSNorm, bias-free
+    attention with RoPE on the timestep index, theta 1e4, SwiGLU with ffn_mult x dim), a final RMSNorm. A token attends
+    to its own timestep (both ways) and the earlier ones. Returns the current timestep's N rows [B, N, dim]. Linear
+    weights normal(0, 0.02); moment tokens 0.02 x randn (the official init)."""
+
+    def __init__(self, dim, num_moment_tokens=4, history=4, num_layers=2, num_heads=16, ffn_mult=4, rms_eps=1e-5,
+                 init_range=0.02, moment_init_std=0.02):
+        super().__init__()
+        assert dim % num_heads == 0, (dim, num_heads)
+        self.num_moment_tokens, self.history = num_moment_tokens, history
+        self.moment_tokens = nn.Parameter(moment_init_std * torch.randn(num_moment_tokens, dim))
+        self.blocks = nn.ModuleList(_HamletBlock(dim, num_heads, ffn_mult, rms_eps) for _ in range(num_layers))
+        self.final_norm = _RMSNorm(dim, rms_eps)
+        for m in self.blocks.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, mean=0.0, std=init_range)
+        hd = dim // num_heads
+        pos = torch.arange(history).repeat_interleave(num_moment_tokens).float()
+        inv = 1.0 / (10000.0 ** (torch.arange(0, hd, 2).float() / hd))
+        ang = torch.cat([pos[:, None] * inv[None]] * 2, -1)  # [L, hd]
+        self.register_buffer("rope_cos", ang.cos(), persistent=False)
+        self.register_buffer("rope_sin", ang.sin(), persistent=False)
+        allow = pos[None, :] <= pos[:, None]  # key timestep <= query timestep
+        self.register_buffer("attn_mask", torch.zeros(allow.shape).masked_fill(~allow, float("-inf")), persistent=False)
+
+    def forward(self, moments):
+        """moments: [B, history, N, dim], oldest first."""
+        b, t, n, d = moments.shape
+        x = moments.reshape(b, t * n, d).to(self.final_norm.weight.dtype)
+        cos, sin, mask = (z.to(x.dtype) for z in (self.rope_cos, self.rope_sin, self.attn_mask))
+        for blk in self.blocks:
+            x = blk(x, cos, sin, mask)
+        return self.final_norm(x)[:, -n:]
+
+
 @FRAMEWORK_REGISTRY.register("QwenGR00T_Memory")
 class Qwen_GR00T_Memory(Qwen_GR00T):
     def __init__(self, config: Optional[dict] = None, **kwargs) -> None:
         super().__init__(config)
         mcfg = self.config.framework.get("memory", {})
-        d_model = int(mcfg.get("d_model", 1024))
-        dit_cfg = self.config.framework.action_model.diffusion_model_cfg
-        if not dit_cfg.get("memory_cond", False) or int(dit_cfg.get("memory_dim", 0) or 0) != d_model:
-            raise ValueError("QwenGR00T_Memory needs framework.action_model.diffusion_model_cfg.memory_cond: true "
-                             f"and memory_dim == framework.memory.d_model ({d_model})")
         vl_dim = self.qwen_vl_interface.model.config.hidden_size
-        embed = self.qwen_vl_interface.model.get_input_embeddings().weight
-        self.memory_module = MomentMemory(
-            vl_dim,
-            num_moment_tokens=int(mcfg.get("num_moment_tokens", 4)),
-            history=int(mcfg.get("history", 4)),
-            d_model=d_model,
-            num_layers=int(mcfg.get("num_layers", 2)),
-            num_heads=int(mcfg.get("num_heads", 8)),
+        dit_cfg = self.config.framework.action_model.diffusion_model_cfg
+        # memory.arch: "moment_memory" (default; the first runs: LayerNorm + projection to d_model, learned time /
+        # token embeddings, nn.TransformerEncoder) or "hamlet" (the official MemoryTransformer at the VLM width).
+        # memory.condition: "cross_attn" (default; the DiT's separate zero-initialised memory cross-attention,
+        # diffusion_model_cfg.memory_cond) or "concat" (the official: the memory rows appended to the VLM tokens,
+        # in the moment tokens' place, read by the DiT's VL cross-attention; needs the VLM width, memory_cond off).
+        self.memory_arch = str(mcfg.get("arch", "moment_memory"))
+        self.memory_condition = str(mcfg.get("condition", "cross_attn"))
+        if self.memory_condition == "concat":
+            if dit_cfg.get("memory_cond", False) or self.memory_arch != "hamlet":
+                raise ValueError("memory.condition: concat needs memory.arch: hamlet (VLM-width memory) and "
+                                 "diffusion_model_cfg.memory_cond: false")
+        elif self.memory_condition == "cross_attn":
+            width = vl_dim if self.memory_arch == "hamlet" else int(mcfg.get("d_model", 1024))
+            if not dit_cfg.get("memory_cond", False) or int(dit_cfg.get("memory_dim", 0) or 0) != width:
+                raise ValueError("memory.condition: cross_attn needs diffusion_model_cfg.memory_cond: true and "
+                                 f"memory_dim == the memory width ({width})")
+        else:
+            raise ValueError(f"memory.condition must be cross_attn or concat, got {self.memory_condition!r}")
+        if self.memory_arch == "hamlet":
+            self.memory_module = HamletMemory(
+                vl_dim,
+                num_moment_tokens=int(mcfg.get("num_moment_tokens", 4)),
+                history=int(mcfg.get("history", 4)),
+                num_layers=int(mcfg.get("num_layers", 2)),
+                num_heads=int(mcfg.get("num_heads", 16)),
+                ffn_mult=int(mcfg.get("ffn_mult", 4)),
+                moment_init_std=float(mcfg.get("moment_init_std", 0.02)),
+            )
+        elif self.memory_arch == "moment_memory":
+            embed = self.qwen_vl_interface.model.get_input_embeddings().weight
+            self.memory_module = MomentMemory(
+                vl_dim,
+                num_moment_tokens=int(mcfg.get("num_moment_tokens", 4)),
+                history=int(mcfg.get("history", 4)),
+                d_model=int(mcfg.get("d_model", 1024)),
+                num_layers=int(mcfg.get("num_layers", 2)),
+                num_heads=int(mcfg.get("num_heads", 8)),
                 dropout=float(mcfg.get("dropout", 0.1)),
-            moment_init_std=float(embed.detach().float().std()),  # same scale as the token embeddings
-        )
+                moment_init_std=float(embed.detach().float().std()),  # same scale as the token embeddings
+            )
+        else:
+            raise ValueError(f"memory.arch must be moment_memory or hamlet, got {self.memory_arch!r}")
         # How the moment outputs are computed:
         #   "append"   (default, what the first runs used): placeholders appended to the input ids, the
         #              embedding hook writes the moment tokens into them; see exact_context_pass.
@@ -187,6 +298,16 @@ class Qwen_GR00T_Memory(Qwen_GR00T):
         self.moment_placeholder_id = ids[0]
 
     # ------------------------------------------------------------------
+    def _dit_context(self, vl_embs, mask, memory):
+        """-> (DiT encoder tokens, their mask, memory_states). memory.condition concat (the official HAMLET
+        cross_attn): the current memory rows take the moment tokens' place at the end of the VLM tokens, read by the
+        DiT's own VL cross-attention. cross_attn: the DiT's separate zero-initialised memory cross-attention."""
+        if self.memory_condition == "concat":
+            ones = torch.ones(memory.shape[:2], dtype=torch.bool, device=memory.device)
+            mask = torch.ones(vl_embs.shape[:2], dtype=torch.bool, device=vl_embs.device) if mask is None else mask.to(torch.bool)
+            return torch.cat([vl_embs, memory.to(vl_embs.dtype)], 1), torch.cat([mask, ones], 1), None
+        return vl_embs, mask, memory
+
     def _vlm_forward(self, qwen_inputs):
         with torch.autocast("cuda", dtype=getattr(self.qwen_vl_interface, "autocast_dtype", torch.bfloat16)):
             outputs = self.qwen_vl_interface(
@@ -280,19 +401,31 @@ class Qwen_GR00T_Memory(Qwen_GR00T):
             )
         return vl_embs, attention_mask, out.hidden_states[-1]
 
+    def _frames(self, images):
+        """One sample's images, camera-major (per camera its frames oldest first, as the data configs' video_offsets
+        lay them out) -> its frames oldest first, each the list of its framework.num_views camera images (one VLM
+        pass per frame sees all cameras, like QwenGR00T's call). num_views unset = one camera."""
+        images = list(images)
+        v = int(self.config.framework.get("num_views", 0) or 0) or 1
+        if len(images) % v:
+            raise ValueError(f"{len(images)} images per sample is not a multiple of framework.num_views {v}")
+        k = len(images) // v
+        return [[images[c * k + j] for c in range(v)] for j in range(k)]
+
     def _encode_with_history(self, batch_images, instructions, moment_grad: bool, past_moments=None):
-        """batch_images: per sample a list of history frames, oldest first (or just the current frame
-        when past_moments [B, history-1, N, H] is given). Returns vl_embs, attention mask,
-        all moments [B, history, N, H] and the current moments [B, N, H]."""
+        """batch_images: per sample its history frames, oldest first, camera-major with framework.num_views cameras
+        (or just the current frame's cameras when past_moments [B, history-1, N, H] is given). Returns vl_embs,
+        attention mask, all moments [B, history, N, H] and the current moments [B, N, H]."""
         history = self.memory_module.history
-        current = [list(images)[-1:] for images in batch_images]
+        frames = [self._frames(images) for images in batch_images]
+        current = [f[-1] for f in frames]
         vl_embs, attention_mask, moments_now = self._vlm_encode(current, instructions, moment_grad)
         if past_moments is None:
-            counts = {len(images) for images in batch_images}
+            counts = {len(f) for f in frames}
             if counts != {history}:
                 raise ValueError(f"expected {history} frames per sample (oldest first), got {sorted(counts)}; "
                                  "use a *_hist30 data config or pass past_moments")
-            past_images = [list(images)[s:s + 1] for s in range(history - 1) for images in batch_images]
+            past_images = [f[s] for s in range(history - 1) for f in frames]
             _, _, past = self._vlm_encode(past_images, list(instructions) * (history - 1),
                                           moment_grad=moment_grad and self.past_moment_grad, need_context=False)
             b, n, h = moments_now.shape
@@ -321,17 +454,18 @@ class Qwen_GR00T_Memory(Qwen_GR00T):
 
         t_head = time.perf_counter()
         with torch.autocast("cuda", dtype=torch.float32):
-            memory = self.memory_module(moments)  # [B, N, d_model]
+            memory = self.memory_module(moments)  # [B, N, d_model] (HamletMemory: d_model = the VLM width)
             actions = torch.tensor(np.array(actions), device=last_hidden.device, dtype=last_hidden.dtype)
             actions_target = actions[:, -self.action_horizon :, :]
 
             repeated_diffusion_steps = self.config.framework.action_model.get("repeated_diffusion_steps", 4)
             actions_target_repeated = actions_target.repeat(repeated_diffusion_steps, 1, 1)
-            last_hidden_repeated = last_hidden.repeat(repeated_diffusion_steps, 1, 1)
-            memory_repeated = memory.repeat(repeated_diffusion_steps, 1, 1)
+            enc, enc_mask, mem_states = self._dit_context(last_hidden, backbone_attention_mask, memory)
+            last_hidden_repeated = enc.repeat(repeated_diffusion_steps, 1, 1)
+            memory_repeated = None if mem_states is None else mem_states.repeat(repeated_diffusion_steps, 1, 1)
             mask_repeated = None
-            if backbone_attention_mask is not None:
-                mask_repeated = backbone_attention_mask.repeat(repeated_diffusion_steps, 1).to(dtype=torch.bool)
+            if enc_mask is not None:
+                mask_repeated = enc_mask.repeat(repeated_diffusion_steps, 1).to(dtype=torch.bool)
 
             state_t = state_repeated = None
             if state is not None:
@@ -355,10 +489,10 @@ class Qwen_GR00T_Memory(Qwen_GR00T):
             was_training = self.action_model.training
             self.action_model.eval()
             with torch.autocast("cuda", dtype=torch.float32):
-                mask = backbone_attention_mask.to(dtype=torch.bool) if backbone_attention_mask is not None else None
+                enc, enc_mask, mem_states = self._dit_context(last_hidden.detach(), backbone_attention_mask, memory.detach())
+                mask = enc_mask.to(dtype=torch.bool) if enc_mask is not None else None
                 pred_eval = self.action_model.predict_action(
-                    last_hidden, state_t, encoder_attention_mask=mask, progress=progress_t,
-                    memory_states=memory.detach(),
+                    enc, state_t, encoder_attention_mask=mask, progress=progress_t, memory_states=mem_states,
                 )
             if was_training:
                 self.action_model.train()
@@ -408,9 +542,9 @@ class Qwen_GR00T_Memory(Qwen_GR00T):
                 progress = torch.as_tensor(progress, device=last_hidden.device)
             with torch.autocast("cuda", dtype=torch.float32):
                 memory = self.memory_module(moments)
+                enc, enc_mask, mem_states = self._dit_context(last_hidden, backbone_attention_mask, memory)
                 pred_actions = self.action_model.predict_action(
-                    last_hidden, state, encoder_attention_mask=backbone_attention_mask, progress=progress,
-                    memory_states=memory,
+                    enc, state, encoder_attention_mask=enc_mask, progress=progress, memory_states=mem_states,
                 )
         return {
             "normalized_actions": pred_actions.detach().cpu().numpy(),

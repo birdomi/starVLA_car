@@ -70,6 +70,11 @@ EPSILON = 5e-4
 
 #  LeRobot v3.0 dataset file names 
 LE_ROBOT3_TASKS_FILENAME = "meta/tasks.parquet"
+# HAMLET time-contrastive negatives (QwenGR00T_MomentTCL, after the official HAMLET-Isaac-GR00T sentinel): a video
+# delta of FAR_NEGATIVE loads, per sample, one frame of the same episode drawn uniformly from those at least
+# datasets.vla_data.far_negative_min_distance (default 30) frames from the step (all cameras share it); if there is none,
+# the step + that distance, clamped to the episode.
+FAR_NEGATIVE = -999
 LE_ROBOT3_EPISODE_FILENAME = "meta/episodes/*/*.parquet"
 
 
@@ -1679,6 +1684,7 @@ class LeRobotSingleDataset(Dataset):
         data = {}
         # Get the data for all modalities # just for action base data
         self.curr_traj_data = self.get_trajectory_data(trajectory_id)
+        self._resolve_far_negative(trajectory_id, base_index)
         # TODO @JinhuiYE The logic below is poorly implemented. Data reading should be directly based on curr_traj_data.
         for modality in self.modality_keys:
             # Get the data corresponding to each key in the modality
@@ -1686,6 +1692,17 @@ class LeRobotSingleDataset(Dataset):
                 data[key] = self.get_data_by_modality(trajectory_id, modality, key, base_index)
         data = self._apply_action_mode(data)
         return data
+
+    def _resolve_far_negative(self, trajectory_id: int, base_index: int) -> None:
+        """Draw this sample's FAR_NEGATIVE frame once (python random: seeded per dataloader worker by torch)."""
+        self._far_negative_index = None
+        if not any(FAR_NEGATIVE in np.asarray(self.delta_indices[k]) for k in self.modality_keys.get("video", [])):
+            return
+        length = int(self.trajectory_lengths[self.get_trajectory_index(trajectory_id)])
+        min_dist = int(self.data_cfg.get("far_negative_min_distance", 30)) if self.data_cfg is not None else 30
+        anchor = max(0, min(int(base_index), length - 1))
+        far = [i for i in range(length) if abs(i - anchor) >= min_dist]
+        self._far_negative_index = random.choice(far) if far else int(np.clip(anchor + min_dist, 0, length - 1))
 
     def get_trajectory_data(self, trajectory_id: int) -> pd.DataFrame:
         """Get the data for a trajectory."""
@@ -1894,6 +1911,9 @@ class LeRobotSingleDataset(Dataset):
         """
         # Get the step indices
         step_indices = self.delta_indices[key] + base_index
+        far = self.__dict__.get("_far_negative_index")  # FAR_NEGATIVE video delta -> this sample's far frame
+        if far is not None:
+            step_indices = np.where(self.delta_indices[key] == FAR_NEGATIVE, far, step_indices)
         # print(f"{step_indices=}")
         # Get the trajectory index
         trajectory_index = self.get_trajectory_index(trajectory_id)

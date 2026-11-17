@@ -166,6 +166,83 @@ def get_frames_by_indices(
         raise NotImplementedError
 
 
+def _close_tv_reader(reader) -> None:
+    if reader is None:
+        return
+    if hasattr(reader, "_c"):
+        reader._c = None
+    if getattr(reader, "container", None) is not None:
+        reader.container.close()
+        reader.container = None
+
+
+def _tv_next(reader):
+    try:
+        return next(reader)
+    except StopIteration:
+        return None
+
+
+def _torchvision_av_frames(video_path: str, timestamps, max_forward_s: float = 0.1) -> np.ndarray:
+    """The frame closest to every timestamp, with torchvision's pyav VideoReader (video_backend torchvision_av).
+
+    A seek on a reader that has already decoded can land on the NEXT keyframe or yield nothing (PyAV / FFmpeg mp4,
+    seen after reading the frame at t = 0: frames [0, 15, 45, 75] came back as frame 0 + the frames of the next
+    keyframe in a 3-keyframe episode, and as 1 frame for a 1-keyframe episode; the old loop returned that silently).
+    Here a frame more than half a frame period from its timestamp is read again on a fresh reader, exactly as a
+    one-timestamp call reads it, and a timestamp with no frame raises (LeRobotMixtureDataset then draws another sample)
+    instead of returning fewer frames. The distinct timestamps are read once, in increasing order, each by a seek
+    (cheap: ~0.03 s for a 720p frame, while every frame the reader yields costs an RGB conversion, so reading forward
+    only pays for the next few frames, max_forward_s). One-timestamp calls read the same frame as before.
+    """
+    torchvision.set_video_backend("pyav")
+    want = [float(t) for t in np.asarray(timestamps, dtype=np.float64).reshape(-1)]
+    reader = torchvision.io.VideoReader(video_path, "video")
+    try:
+        fps = (reader.get_metadata().get("video", {}).get("fps") or [0.0])[0] or 0.0
+        tol = 0.5 / fps if fps > 0 else 1.0 / 60.0
+        found = {}
+        last = None    # the frame read after the previous timestamp's closest one (the reader's position)
+        used = False   # this reader has decoded (a later seek on it may misbehave)
+        at_first = False  # the previous frame was the file's first one: a seek after it is the known failure case
+        for ts in sorted(set(want)):
+            for attempt in range(2):
+                if attempt == 0 and last is not None and last["pts"] - tol <= ts <= last["pts"] + max_forward_s:
+                    best, best_d = last, abs(last["pts"] - ts)  # continue forward, no seek
+                else:
+                    if attempt == 0 and at_first:  # skip the doomed seek (it decodes up to the next keyframe)
+                        _close_tv_reader(reader)
+                        reader = torchvision.io.VideoReader(video_path, "video")
+                        used = False
+                    reader.seek(ts, keyframes_only=True)
+                    best, best_d = None, float("inf")
+                last = None
+                while True:
+                    frame = _tv_next(reader)
+                    if frame is None:
+                        break
+                    d = abs(frame["pts"] - ts)
+                    if d < best_d:
+                        best, best_d = frame, d
+                    else:
+                        last = frame
+                        break
+                if best is not None and (best_d <= tol or not used):
+                    break
+                if attempt == 0:  # redo it on a fresh reader
+                    _close_tv_reader(reader)
+                    reader = torchvision.io.VideoReader(video_path, "video")
+                    used, last = False, None
+            if best is None:
+                raise ValueError(f"no frame at {ts:.4f} s in {video_path}")
+            used, at_first = True, best["pts"] <= tol
+            data = best["data"]
+            found[ts] = data.cpu().numpy() if isinstance(data, torch.Tensor) else np.asarray(data)
+    finally:
+        _close_tv_reader(reader)
+    return np.stack([found[t] for t in want]).transpose(0, 2, 3, 1)
+
+
 def get_frames_by_timestamps(
     video_path: str,
     timestamps: list[float] | np.ndarray,
@@ -286,14 +363,16 @@ def get_frames_by_timestamps(
                 container = None
     
     elif video_backend == "torchvision_av":
+        return _torchvision_av_frames(video_path, timestamps)
+    elif video_backend == "torchvision_av_legacy":  # the old loop (silently drops / misreads after a seek to t = 0)
         torchvision.set_video_backend("pyav")
         loaded_frames = []
         loaded_ts = []
-        
+
         reader = None
         try:
             reader = torchvision.io.VideoReader(video_path, "video")
-            
+
             for target_ts in timestamps:
                 # Reset reader state
                 reader.seek(target_ts, keyframes_only=True)
