@@ -30,7 +30,7 @@ import pandas as pd
 import torch
 from omegaconf import OmegaConf
 
-from starVLA.dataloader.lerobot_datasets import get_vla_dataset, make_LeRobotSingleDataset
+from starVLA.dataloader.lerobot_datasets import DATASET_NAMED_MIXTURES, get_vla_dataset, make_LeRobotSingleDataset
 from starVLA.model.framework.base_framework import build_framework
 
 HERE = Path(__file__).resolve().parent
@@ -53,9 +53,14 @@ ap.add_argument("--memory_reset", action="store_true", help="memory models: the 
 ap.add_argument("--dtype", default="bfloat16", choices=["float16", "bfloat16", "float32"])
 ap.add_argument("--batch", type=int, default=16, help="episodes walked in parallel")
 ap.add_argument("--seed", type=int, default=0)
+ap.add_argument("--swap_lr", action="store_true", help="feed the model the OPPOSITE turn-signal instruction (left <-> right; other tasks unchanged); errors are still keyed and scored by the true task (language-sensitivity test)")
 ap.add_argument("--part", default="")
 ap.add_argument("--merge_parts", type=int, default=0)
 ap.add_argument("--lists", default=str(HERE / "car_v3_episode_lists_val.json"))
+ap.add_argument("--val", default="", help="comma-separated datasets to evaluate instead of the car-v3 val sets (VAL), "
+                "each with its episodes from --lists, e.g. car-1015-v3-ep/val,car-1015-v3-ep/train (car4task_eval_episodes.json)")
+ap.add_argument("--val_robot", default="", help="data config of the --val sets: a robot type, or 'train' = the run's own "
+                "train-mixture robot type (its video window, e.g. the history frames of a HAMLET run); default the VAL one")
 args = ap.parse_args()
 out_dir = Path(args.out)
 STEPS = [0, 9, 19, 29, 49]
@@ -126,6 +131,13 @@ if mc is not None:  # the checkpoint holds every memory / decision tensor: no pr
     mc.init_from = None
     if mc.get("decision", None) is not None:
         mc.decision.init_from = None
+
+# the evaluated sets: VAL, or --val with --val_robot (read the run's robot before get_vla_dataset touches the mixtures)
+TRAIN_ROBOT = DATASET_NAMED_MIXTURES[cfg.datasets.vla_data.data_mix][0][2]
+if args.val:
+    vr = args.val_robot or dict(VAL).get("car-1015-v3-ep/val")
+    vr = TRAIN_ROBOT if vr == "train" else vr
+    VAL = [(n.strip(), vr) for n in args.val.split(",") if n.strip()]
 
 # train mixture (as the run) -> merged normalization metadata for the val datasets
 train_cfg = OmegaConf.create(OmegaConf.to_container(cfg.datasets.vla_data))
@@ -222,6 +234,10 @@ with torch.no_grad():
             if not act:
                 break
             exs = [ds[pos[e][k * args.stride]] for e in act]
+            true_lang = [x["lang"] for x in exs]
+            if args.swap_lr:   # the model sees the other turn direction; keys / metrics keep the true task
+                sw = lambda s: s.replace("left turn", "\0").replace("right turn", "left turn").replace("\0", "right turn")
+                exs = [dict(x, lang=sw(x["lang"])) for x in exs]
             torch.manual_seed(args.seed * 1000003 + bi * 1009 + k)
             if stream_mem:
                 m = None if (k == 0 or args.memory_reset) else torch.stack([mem[e] for e in act])
@@ -234,10 +250,10 @@ with torch.no_grad():
             gt = unnorm(np.stack([x["action"] for x in exs]), q01, q99)
             d = np.abs(pred - gt)
             for i, (e, x) in enumerate(zip(act, exs)):
-                keys = ("ALL", "set:" + name, x["lang"])
+                keys = ("ALL", "set:" + name, true_lang[i])
                 roll_pred[e].append(pred[i, :args.stride])
                 roll_gt[e].append(gt[i, :args.stride])
-                lang[e] = x["lang"]
+                lang[e] = true_lang[i]
                 held = {"hold_cmd": np.repeat(gt[i, :1], gt.shape[1], 0), "hold_state": np.repeat(hold_state(x["state"])[None], gt.shape[1], 0)}
                 for g, cols in GROUPS.items():
                     v = d[i][:, cols].mean()
@@ -256,6 +272,8 @@ with torch.no_grad():
                         acc["prog"][kk].append(pe)
             k += 1
         short = name.split("/")[0].replace("car-", "").replace("-ep", "").replace("-ov", "")
+        if args.val:  # --val may hold two splits of one dataset (val + held-out train): keep their rollouts apart
+            short += "_" + name.split("/")[-1]
         for e in group:
             P, G = np.concatenate(roll_pred[e])[:T[e]], np.concatenate(roll_gt[e])[:T[e]]
             H = hold_prev(G, args.stride)
@@ -274,6 +292,7 @@ with torch.no_grad():
         print(f"  batch {bi + 1}/{len(batches)} ({name}, {len(group)} episodes)  {time.time() - t0:.0f}s", flush=True)
 
 info = {"ckpt": str(ckpt), "framework": type(model).__name__, "streamed_memory": stream_mem, "memory_reset": args.memory_reset,
+        "swap_lr": args.swap_lr,
         "stride": args.stride, "dtype": args.dtype, "seed": args.seed, "episodes": done}
 if args.part:
     pickle.dump({k: dict(v) for k, v in acc.items()} | {"info": info}, open(out_dir / f"accum_part{p_i}.pkl", "wb"))

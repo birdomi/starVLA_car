@@ -324,6 +324,12 @@ ROBOT_TYPE_CONFIG_MAP = {
     "h1_2_car_3cam_headstate_ch2clip": H12Car3CamCh2ClipDataConfig(video_offsets=(0,), head_state=True),
     # frames t - 60, -45, -30, -15, t (every 0.5 s over the last 2 s; QwenGR00T_EpisodeMemory update_offsets)
     "h1_2_car_3cam_mem60_headstate": H12Car3CamNoHeadCmdDataConfig(video_offsets=(-60, -45, -30, -15, 0), head_state=True),
+    # HAMLET (QwenGR00T_Memory): frames t - 90, -60, -30, t = the last 4 replans at 1 s (history 4, stride 30)
+    "h1_2_car_3cam_hist30_headstate": H12Car3CamNoHeadCmdDataConfig(video_offsets=(-90, -60, -30, 0), head_state=True),
+    # HAMLET's time-contrastive pre-stage (QwenGR00T_MomentTCL, official HAMLET-Isaac-GR00T sampling): per camera the
+    # anchor t and a far negative (video delta -999 = datasets.FAR_NEGATIVE: one frame of the same episode, uniformly
+    # among those >= datasets.vla_data.far_negative_min_distance frames away, shared by the cameras)
+    "h1_2_car_3cam_tcl_headstate": H12Car3CamNoHeadCmdDataConfig(video_offsets=(0, -999), head_state=True),
     "h1_2_car_turn_3cam": H12CarTurnSignal3CamDataConfig(),
     "h1_2_car_turn_3cam_prev30": H12CarTurnSignal3CamPrev30DataConfig(),
     # QwenGR00T_DualSystem (3 cameras, 30 Hz): a[t-60 .. t+120]; stage 1 (System 2) frame t only; stage 2 (System 1)
@@ -475,4 +481,9 @@ DATASET_NAMED_MIXTURES = {
         ("car-0901-ov/val", 1.0, "h1_2_car_3cam_headstate_ch2clip"),
         ("car-3rd-ov/val", 1.0, "h1_2_car_3cam_headstate_ch2clip"),
     ],
+    # car4task-100ep (11-09, make_car4task_subset.py): 100 car-1015-v3-ep/train episodes each of left / right turn
+    # signal, wiper once / twice (seed 0, from the car-v3 training's own episodes), copied as their own dataset
+    "car4task_100ep_3cam_headstate": [("car4task-100ep/train", 1.0, "h1_2_car_3cam_headstate")],
+    "car4task_100ep_3cam_hist30_headstate": [("car4task-100ep/train", 1.0, "h1_2_car_3cam_hist30_headstate")],   # HAMLET
+    "car4task_100ep_3cam_tcl_headstate": [("car4task-100ep/train", 1.0, "h1_2_car_3cam_tcl_headstate")],         # HAMLET TCL
 }

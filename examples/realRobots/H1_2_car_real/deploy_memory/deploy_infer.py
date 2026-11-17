@@ -1,7 +1,7 @@
 """Robot-side policy for the H1-2 car models (QwenGR00T: Qwen3.5 VLM + GR00T flow-matching DiT-B, optionally with the
-streamed episode memory of QwenGR00T_EpisodeMemory), run exactly as trained and evaluated (eval_val_stream.py /
-eval_val_car_v3.py): VLM in bfloat16, memory + DiT in fp32, the training-time normalization
-(deployment/model_server/policy_norm_processor.py on the bundled dataset_statistics.json).
+streamed episode memory of QwenGR00T_EpisodeMemory, or the HAMLET moment memory of QwenGR00T_Memory), run exactly as
+trained and evaluated (eval_val_stream.py / eval_val_car_v3.py): VLM in bfloat16, memory + DiT in fp32, the
+training-time normalization (deployment/model_server/policy_norm_processor.py on the bundled dataset_statistics.json).
 
     from deploy_infer import CarPolicy
     policy = CarPolicy()                                          # everything from this bundle
@@ -29,6 +29,12 @@ of that call. Training drew every interval from 30 +- 9 frames (0.7 - 1.3 s at 3
 in distribution; much faster or slower updates are not. Calls in between (a control loop faster than 1 Hz) are side
 queries: the chunk uses the last committed memory updated with the current frame, and that update is dropped
 (eval_val_stream.py --exec). Call reset() at every episode start: the memory carries the whole episode.
+
+HAMLET models (QwenGR00T_Memory, framework.memory.arch hamlet): trained on the frames t - 3 s, t - 2 s, t - 1 s and t
+(the data config's video offsets -90 / -60 / -30 / 0 at 30 Hz). Every call keeps its frame's moment outputs with its t;
+a call reads the moments of the earlier calls nearest to t - 1 / 2 / 3 s (before the episode start: the first call's, as
+training clamps those frames to frame 0; the first call itself runs its frame as all 4) and its own frame. Query at
+~1 Hz or faster (in between calls only add cache entries); slower calls read older frames than trained (warned once).
 """
 import json
 import sys
@@ -46,6 +52,7 @@ if (_SRC / "starVLA").is_dir() and str(_SRC) not in sys.path:
 
 CAMERAS = ("head_left_2", "wrist_left_2", "wrist_right_2")  # training order: head, left wrist, right wrist
 IMAGE_SIZE = (224, 224)
+FPS = 30.0  # the car recordings: video offsets in frames -> seconds
 
 
 class CarPolicy:
@@ -66,6 +73,12 @@ class CarPolicy:
             overrides.append("framework.episode_memory.init_from=null")
         if mem is not None and mem.get("decision", None) is not None and mem.decision.get("init_from", None):
             overrides.append("framework.episode_memory.decision.init_from=null")
+        # geometry tokens (framework.geometry): the MoGe encoder is built from its model.pt (architecture + weights; the
+        # checkpoint then loads the same weights): use the bundle's copy (moge/<name>/model.pt)
+        geo = cfg.framework.get("geometry", None)
+        if geo is not None:
+            local = BUNDLE / "moge" / Path(str(geo.path)).parent.name / "model.pt"
+            overrides.append(f"framework.geometry.path={local if local.exists() else geo.path}")
         model = baseframework.from_pretrained(str(ckpt), config_overrides=overrides)
         self.has_memory = bool(getattr(model, "mem_tbptt", 0))  # streamed QwenGR00T_EpisodeMemory
         if getattr(model, "episode_memory", None) is not None and not self.has_memory:
@@ -88,6 +101,13 @@ class CarPolicy:
         if len(robots) > 1:
             DATASET_NAMED_MIXTURES[mix_name] = [(DATASET_NAMED_MIXTURES[mix_name][0][0], 1.0, robots[0])]
         dc = ROBOT_TYPE_CONFIG_MAP[robots[0]]
+        # HAMLET moment memory (QwenGR00T_Memory): the history frames are the data config's video offsets
+        self.history = int(getattr(getattr(model, "memory_module", None), "history", 0) or 0)
+        if self.history > 1:
+            offs = [int(o) for o in dc.video_indices]
+            if len(offs) != self.history or offs[-1] != 0 or sorted(offs) != offs:
+                raise ValueError(f"{robots[0]}: video offsets {offs} do not match memory history {self.history}")
+            self.history_offsets_s = [o / FPS for o in offs[:-1]]  # negative, oldest first
         width = lambda mod, key: modality[mod][key.split(".", 1)[1]]["end"] - modality[mod][key.split(".", 1)[1]]["start"]
         dc.state_key_dims = {k: width("state", k) for k in dc.state_keys}
         dc.action_key_dims = {k: width("action", k) for k in dc.action_keys}
@@ -109,7 +129,27 @@ class CarPolicy:
         self.instruction = instruction
         self.memory = None   # committed memory [1, N, d] (None: the next call is the episode's first update)
         self.t_mem = None    # t of the last memory update
+        self.moment_cache = []  # HAMLET: (t, moment outputs [N, H]) of this episode's calls
+        self._warned_gap = False
         self.calls = 0
+
+    def _moments_at(self, tau):
+        """HAMLET: the cached moments of the call nearest to time tau (at or before the first call: the first call's)."""
+        ts = np.array([c[0] for c in self.moment_cache])
+        if tau <= ts[0]:
+            return self.moment_cache[0][1]
+        i = int(np.argmin(np.abs(ts - tau)))
+        if abs(ts[i] - tau) > 0.25 and not self._warned_gap:
+            print(f"[CarPolicy] WARNING history frame for t={tau:.2f}s read from the call at {ts[i]:.2f}s: "
+                  f"query at ~1 Hz or faster (trained on frames exactly 1 / 2 / 3 s back)")
+            self._warned_gap = True
+        return self.moment_cache[i][1]
+
+    def _remember(self, t, moments):
+        """HAMLET: keep this call's moments; drop entries older than the oldest history frame needs (keep the first)."""
+        self.moment_cache.append((float(t), np.asarray(moments, np.float32)))
+        keep_from = float(t) + min(self.history_offsets_s) - 1.0
+        self.moment_cache = self.moment_cache[:1] + [c for c in self.moment_cache[1:] if c[0] >= keep_from]
 
     def state42(self, state63):
         return np.asarray(state63, np.float64)[self.state_index]
@@ -136,6 +176,14 @@ class CarPolicy:
             out = self.model.predict_action([example], memory=self.memory)
             if update:
                 self.memory, self.t_mem = out["memory"], float(t)
+        elif self.history > 1:
+            if not self.moment_cache:  # episode start: every history frame is this frame (camera-major, as the loader)
+                example["image"] = [im for im in example["image"] for _ in range(self.history)]
+            else:
+                example["past_moments"] = np.stack([self._moments_at(float(t) + o) for o in self.history_offsets_s])
+            out = self.model.predict_action([example])
+            self._remember(t, out["moments"][0])
+            update = True
         else:
             out = self.model.predict_action([example])
         self.calls += 1

@@ -9,7 +9,6 @@
 #SBATCH --nodes=8
 #SBATCH --ntasks-per-node=1
 #SBATCH --gres=gpu:4
-#SBATCH --cpus-per-task=72
 #SBATCH --exclusive
 #SBATCH -t 24:00:00
 #SBATCH --comment="field=robotics;appl=deepspeed"
@@ -55,9 +54,11 @@ echo "[$(date)] ${SLURM_NNODES} nodes, master ${MASTER_ADDR}:${MASTER_PORT}, yam
 # Triton cache per node on local /tmp: 32 ranks compiling into the shared ~/.triton on /home01 race and read
 # half-written metadata (JSONDecodeError at the first step).
 # Node 0 logs its 4 GPUs (memory / utilization) once a minute next to the job log: <log stem>_gpu.csv.
+# HANGANG policy (11-09): --cpus-per-task on the srun line (288 = all cores for the one task per node), not in the
+# #SBATCH header (a 1-node GPU job must not set it there); multi-node jobs need --exclusive (kept).
 # Processes / threads: 4 ranks x 16 dataloader workers + Triton / LLVM compile threads sit close to the soft
 # RLIMIT_NPROC (16384); a resume died at its first step on "pthread_create failed" (10-30) -> raise it to the hard limit.
-srun --kill-on-bad-exit=1 bash -c '
+srun --kill-on-bad-exit=1 --cpus-per-task=288 bash -c '
 ulimit -u $(ulimit -Hu) 2>/dev/null || true
 [ "${SLURM_NODEID}" = 0 ] && echo "[node0] max user processes: $(ulimit -u) (hard $(ulimit -Hu))"
 export TRITON_CACHE_DIR=/tmp/triton_${SLURM_JOB_ID}_${SLURM_NODEID}
