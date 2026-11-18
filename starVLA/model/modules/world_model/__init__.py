@@ -22,6 +22,10 @@ def get_world_model(config):
         from ..vlm.CosmosReason2 import _CosmosReason2_Interface
 
         return _CosmosReason2_Interface(config)
+    elif "cosmos3" in wm_name.lower():
+        from .Cosmos3Edge import _Cosmos3Edge_Interface
+
+        return _Cosmos3Edge_Interface(config)
     elif "cosmos-predict2" in wm_name.lower() or "cosmos-predict2" in wm_name.lower():
         from .CosmoPredict2 import _CosmoPredict2_Interface
 

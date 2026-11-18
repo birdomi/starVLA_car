@@ -1,0 +1,100 @@
+# 100-step joint reference with 6-D future base rotation relative to the observation heading.
+# The 43 state channels and first 43 action channels match the 5k-step warm start.
+run_id: starvla_cosmos3edge_policy_video_past4_chunk100_g1_kimbap_3cam_joint_root6d_30k_b64
+run_root_dir: /mnt/DATA3/yyg/checkpoints   # /mnt/DATA2 is 95% full
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_g1_kimbap
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: Cosmos3EdgePolicy
+  world_model:
+    base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
+    image_size: [256, 256]    # per camera view [H, W]; one token per 32 x 32 pixels
+    view_layout: horizontal
+    view_point: auto          # 3 views -> concat_view
+    prompt_format: json
+    fps: 50                   # control rate of the action chunk
+    train_und_tower: false
+    train_gen_tower: true
+    gradient_checkpointing: false
+    # rows 30 / 31 as released: never trained (zero bias), weight std 0.077 / 0.014 = the scale of the trained rows
+    action_domain_id: 30
+    state_domain_id: 31
+    action_head_init: keep
+    predict_future_video: true
+    past_frames: 4            # per camera; data config ..._past12x4_future12x4 = t-48, -36, -24, -12
+    future_frames: 4          # per camera: t+12, +24, +36, +48
+    video_fps: 4.166667       # = fps / 12: a future frame every 12 control steps
+    video_loss_weight: 1.0
+    eval_samples: 4
+    # the VAE decoder stays (no vae_encoder_only): the sample grids decode the generated latents
+  action_model:
+    action_dim: 49          # body_q(29) + L/R hand(6+6) + pantilt(2) + relative root rotation(6)
+    state_dim: 43           # the same groups at t
+    action_horizon: 100     # 2.0 s at 50 Hz
+    use_state: true
+    repeated_diffusion_steps: 1   # every repeat is a full backbone pass
+    noise_shift: 3.0
+    num_inference_timesteps: 4
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data   # prepare_g1_kimbap.py --dst /mnt/DATA3/yyg/data/g1-microwave-kimbap-root6d
+    data_mix: g1_kimbap_3cam_joint_root6d_past12x4_future12x4_chunk100
+    emit_frame_meta: true   # frame_offsets: the framework splits the 27 images into past / observation / future by them
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}   # one draw for all 27 images
+    lerobot_version: auto   # v2.0 from meta/info.json
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 16   # 16 x 4 GPUs = global 64
+    load_all_data_for_training: true
+    obs_image_size: [256, 256]   # = world_model.image_size: the loader's frames go into the canvas as they are
+    delete_pause_frame: false
+    # source mp4s are GOP 250 (a keyframe every 5 s): decode on the GPU, as in the local car runs
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 8
+    prefetch_factor: 4
+    cache_parquet_tables: false      # one small parquet per episode
+    in_order: false
+  val_data:   # fixed validation examples for trainer_eval_hook (main process, CPU decoding, training statistics)
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data
+    data_mix: g1_kimbap_val_3cam_joint_root6d_past12x4_future12x4_chunk100   # 11 held-out episodes
+    emit_frame_meta: true
+    lerobot_version: auto
+    action_mode: abs
+    obs_image_size: [256, 256]
+    video_backend: torchcodec
+
+trainer:
+  # step 5000 of the 50-step-chunk run: gen tower, action / state projections and video head
+  pretrained_checkpoint: /mnt/DATA3/yyg/checkpoints/starvla_cosmos3edge_policy_video_past4_g1_kimbap_3cam_joint_30k_b64/checkpoints/steps_5000_pytorch_model.pt
+  max_train_steps: 30000
+  num_warmup_steps: 1000
+  save_interval: 5000
+  eval_interval: 500
+  learning_rate:
+    base: 5.0e-05           # generation tower (incl. the action projections and the video head)
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0       # also keeps the other embodiments' projection rows as they are

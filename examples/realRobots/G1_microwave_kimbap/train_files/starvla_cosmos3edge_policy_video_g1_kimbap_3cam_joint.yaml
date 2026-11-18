@@ -1,0 +1,110 @@
+# Cosmos3EdgePolicy with joint video + action denoising (framework.world_model.predict_future_video) on the G1
+# microwave-kimbap export: starvla_cosmos3edge_policy_g1_kimbap_3cam_joint.yaml plus a future clip the backbone
+# denoises next to the action chunk, at the same noise level (the base model's action "policy" mode).
+#  * observation: the 3 camera frames t (front_view, left_wrist_view, right_wrist_view), 256 x 256 each, side by side
+#    in one 768 x 256 canvas -> 192 clean vision tokens
+#  * future clip: the same 3 cameras at t+12, +24, +36, +48 (0.24 s apart = 4.17 fps, up to 0.96 s of the 1.0 s
+#    chunk) -> the VAE packs the 4 frames into ONE latent frame -> 192 noisy vision tokens (video head proj_out trained)
+#  * state 43-D at t (1 clean token), action 43-D = the measured joints at t+1 .. t+50 (50 noisy tokens), as before
+#  * sequence: 137 prompt | 192 observation | 192 future | 1 state | 50 action = 572 tokens
+#  * loss = action_loss + video_loss (both flow-matching MSE); inference: 4 Euler steps for actions and future latents
+#  * every eval_interval: 4 fixed val examples -> <run dir>/samples/step_<step>.png (recorded vs generated future
+#    frames) and eval/video_psnr (generated), video_psnr_copy (observation held still), video_psnr_vae (VAE ceiling)
+#  * ZeRO-0 (the launcher sets ACCELERATE_DEEPSPEED_ZERO_STAGE=0), 16 x 4 GPUs = global 64
+# 1 epoch = 759k / 64 = 11.9k steps; 30k steps ~ 2.5 epochs. Checkpoints hold the trained weights only (5.7 GB each).
+# Launch: examples/realRobots/G1_microwave_kimbap/train_files/run_g1_kimbap.sh <this yaml>
+run_id: starvla_cosmos3edge_policy_video_g1_kimbap_3cam_joint_30k_b64
+run_root_dir: /mnt/DATA3/yyg/checkpoints   # /mnt/DATA2 is 95% full
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_g1_kimbap
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: Cosmos3EdgePolicy
+  world_model:
+    base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
+    image_size: [256, 256]    # per camera view [H, W]; one token per 32 x 32 pixels
+    view_layout: horizontal
+    view_point: auto          # 3 views -> concat_view
+    prompt_format: json
+    fps: 50                   # control rate of the action chunk
+    train_und_tower: false
+    train_gen_tower: true
+    gradient_checkpointing: false
+    # rows 30 / 31 as released: never trained (zero bias), weight std 0.077 / 0.014 = the scale of the trained rows
+    action_domain_id: 30
+    state_domain_id: 31
+    action_head_init: keep
+    predict_future_video: true
+    future_frames: 4          # per camera; data config g1_kimbap_3cam_joint_future12x4 = t+12, +24, +36, +48
+    video_fps: 4.166667       # = fps / 12: a future frame every 12 control steps
+    video_loss_weight: 1.0
+    eval_samples: 4
+    # the VAE decoder stays (no vae_encoder_only): the sample grids decode the generated latents
+  action_model:
+    action_dim: 43          # measured body_q(29) + L hand(6) + R hand(6) + pantilt(2) at t+1 .. t+50
+    state_dim: 43           # the same groups at t
+    action_horizon: 50      # 1.0 s at 50 Hz
+    use_state: true
+    repeated_diffusion_steps: 1   # every repeat is a full backbone pass
+    noise_shift: 3.0
+    num_inference_timesteps: 4
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data   # prepare_g1_kimbap.py --dst /mnt/DATA3/yyg/data/g1-microwave-kimbap-ep
+    data_mix: g1_kimbap_3cam_joint_future12x4
+    emit_frame_meta: true   # frame_offsets: the framework splits the 15 images into observation / future clip by them
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}   # one draw for all 15 images
+    lerobot_version: auto   # v2.0 from meta/info.json
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 16   # 16 x 4 GPUs = global 64
+    load_all_data_for_training: true
+    obs_image_size: [256, 256]   # = world_model.image_size: the loader's frames go into the canvas as they are
+    delete_pause_frame: false
+    # source mp4s are GOP 250 (a keyframe every 5 s): decode on the GPU, as in the local car runs
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 8
+    prefetch_factor: 4
+    cache_parquet_tables: false      # one small parquet per episode
+    in_order: false
+  val_data:   # fixed validation examples for trainer_eval_hook (main process, CPU decoding, training statistics)
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data
+    data_mix: g1_kimbap_val_3cam_joint_future12x4   # 11 held-out episodes
+    emit_frame_meta: true
+    lerobot_version: auto
+    action_mode: abs
+    obs_image_size: [256, 256]
+    video_backend: torchcodec
+
+trainer:
+  max_train_steps: 30000
+  num_warmup_steps: 1000
+  save_interval: 5000
+  eval_interval: 500
+  learning_rate:
+    base: 5.0e-05           # generation tower (incl. the action projections and the video head)
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0       # also keeps the other embodiments' projection rows as they are

@@ -1,0 +1,83 @@
+# QwenGR00T (Qwen3.5-2B, fully fine-tuned + GR00T flow DiT-B) on the G1 microwave-kimbap export (217 train episodes,
+# 4.2 h, 759k frames at 50 Hz; data_registry/data_config.py). Model recipe of
+# starvla_qwen35_2b_gr00t_dit_car_v3_3cam_50k.yaml, system settings of the local 4-GPU car runs
+# (starvla_qwengr00t_carfew_v1_2b_front_abs.yaml):
+#  * Qwen on the 3 camera frames t (front_view, left_wrist_view, right_wrist_view), 224 x 224, one ColorJitter draw
+#  * state 43-D at t = measured body_q(29) + hands(6 + 6) + pantilt(2); q99, hands min_max (data_config.py)
+#  * action 43-D = the same measured joints at t+1 .. t+50 (1.0 s at 50 Hz), absolute, same normalization: body_q feeds the SONIC
+#    encoder at deployment
+#  * fp32 weights, ZeRO-0 (the launcher sets ACCELERATE_DEEPSPEED_ZERO_STAGE=0), 16 x 4 GPUs = global 64
+# 1 epoch = 759k / 64 = 11.9k steps; 30k steps ~ 2.5 epochs.
+# Launch: examples/realRobots/G1_microwave_kimbap/train_files/run_g1_kimbap.sh <this yaml>
+run_id: starvla_qwen35_2b_dit_g1_kimbap_3cam_joint_30k_b64
+run_root_dir: /mnt/DATA3/yyg/checkpoints   # /mnt/DATA2 is 95% full; fp32 2B checkpoints are ~11 GB each
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_g1_kimbap
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: QwenGR00T
+  qwenvl:
+    base_vlm: Qwen/Qwen3.5-2B
+    # fla Triton kernels recompile per sequence length -> pad prompts to a multiple of 64
+    pad_to_multiple_of: 64
+    attn_implementation: flash_attention_2
+    torch_dtype: float32
+  action_model:
+    action_model_type: DiT-B
+    action_dim: 43          # measured body_q(29) + L hand(6) + R hand(6) + pantilt(2) at t+1 .. t+50
+    state_dim: 43           # the same groups at t
+    action_horizon: 50      # 1.0 s at 50 Hz; data config g1_kimbap_3cam_joint = t+1 .. t+50
+    repeated_diffusion_steps: 8
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 0
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data   # prepare_g1_kimbap.py --dst /mnt/DATA3/yyg/data/g1-microwave-kimbap-ep
+    data_mix: g1_kimbap_3cam_joint
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}
+    lerobot_version: auto   # v2.0 from meta/info.json
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 16   # 16 x 4 GPUs = global 64
+    load_all_data_for_training: true
+    obs_image_size: [224, 224]
+    delete_pause_frame: false
+    # source mp4s are GOP 250 (a keyframe every 5 s): decode on the GPU, as in the local car runs
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 8
+    prefetch_factor: 4
+    cache_parquet_tables: false      # one small parquet per episode
+    in_order: false
+
+trainer:
+  max_train_steps: 30000
+  num_warmup_steps: 1000
+  save_interval: 5000
+  eval_interval: 500
+  learning_rate:
+    base: 1.0e-05           # qwen_vl_interface (full fine-tuning)
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  gradient_checkpointing: true
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0

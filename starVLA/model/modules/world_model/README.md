@@ -40,6 +40,7 @@ wm = get_world_model(config)  # Dispatches on model name
 |------|------|-----------|------|
 | `CosmosReason2.py` | `_CosmosReason2_Interface` | nvidia/Cosmos-Reason2-2B | Qwen3-VL (autoregressive LM), hidden=2048 |
 | `CosmoPredict2.py` | `_CosmoPredict2_Interface` | nvidia/Cosmos-Predict2-2B | DiT (Diffusion Transformer), hidden=4096 |
+| `Cosmos3Edge.py` | `_Cosmos3Edge_Interface` | nvidia/Cosmos3-Edge | Mixture-of-Transformers (text + generation tower), hidden=2048, native action tokens |
 
 ## Usage in Framework Layer
 
