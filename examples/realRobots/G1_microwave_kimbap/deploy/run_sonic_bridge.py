@@ -14,7 +14,7 @@ from deployment.model_server.tools.websocket_policy_client import WebsocketClien
 from sonic_bridge import CONTROL_HZ, ObservationHistory, check_recorded_sonic_artifacts, request_reference, sonic_stop_message
 
 
-def run_loop(client, robot_io, publish, instruction, past_frames, replan_ticks, image_size=(256, 256), stop_after=None, native_tokens=False, dual_head=False, use_root_rotation=False):
+def run_loop(client, robot_io, publish, instruction, past_frames, replan_ticks, image_size=(256, 256), stop_after=None, native_tokens=False, dual_head=False, use_root_rotation=False, action_head=None):
     """Drive the I/O loop while a single worker waits for Cosmos inference."""
     history = ObservationHistory(past_frames=past_frames, max_camera_lag=2, image_size=image_size)
     start = time.monotonic()
@@ -61,7 +61,7 @@ def run_loop(client, robot_io, publish, instruction, past_frames, replan_ticks, 
                         raise ValueError("joint+root policies require base_quat (wxyz) from the capture")
                     root_reference = np.asarray(capture_quat, dtype=np.float32).copy()
                 pending = executor.submit(
-                    request_reference, client, example, tick, root_reference, native_tokens, dual_head,
+                    request_reference, client, example, tick, root_reference, native_tokens, dual_head, action_head,
                 )
                 last_request = tick
     finally:
@@ -112,6 +112,8 @@ def main():
                 client, robot_io, publisher.send, args.instruction, args.past_frames, args.replan_ticks,
                 image_size=metadata["training_obs_image_size"], native_tokens=native_tokens, dual_head=dual_head,
                 use_root_rotation="root6d" in mix and not native_tokens,
+                # a server with separate heads samples the active one alone (half the batch)
+                action_head=args.action_head if metadata.get("action_heads") else None,
             )
         finally:
             client.close()
