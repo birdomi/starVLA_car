@@ -11,7 +11,8 @@ import pyarrow.parquet as pq
 from scipy.spatial.transform import Rotation
 
 from examples.realRobots.G1_microwave_kimbap import prepare_g1_kimbap as prepare
-from examples.realRobots.G1_microwave_kimbap.pose_segments import blend_seams, fill_missing, pose_rows, seam_rows
+from examples.realRobots.G1_microwave_kimbap.pose_segments import (blend_seams, fill_missing, interpolate_missing, pose_rows,
+                                                               seam_rows)
 from examples.realRobots.G1_microwave_kimbap.root_rotation import quat_to_rot6d
 
 FPS = 50
@@ -110,14 +111,25 @@ class BlendSeamsTest(unittest.TestCase):
 
 
 class FillMissingTest(unittest.TestCase):
-    def test_next_recorded_value(self):
+    def test_previous_recorded_value(self):
         values = np.arange(10, dtype=np.float64)[:, None] * np.ones((1, 3))
         present = np.array([0, 1, 1, 0, 0, 1, 1, 0, 0, 0], dtype=bool)
         filled = fill_missing(values, present)
-        self.assertEqual(filled[:, 0].tolist(), [1, 1, 2, 5, 5, 5, 6, 6, 6, 6])
+        self.assertEqual(filled[:, 0].tolist(), [1, 1, 2, 2, 2, 5, 6, 6, 6, 6])
         self.assertEqual(values[0, 0], 0.0)  # the input is left alone
         np.testing.assert_array_equal(fill_missing(values, np.zeros(10, dtype=bool)), values)
         np.testing.assert_array_equal(fill_missing(values, np.ones(10, dtype=bool)), values)
+
+
+class InterpolateMissingTest(unittest.TestCase):
+    def test_linear_between_valid_rows(self):
+        values = np.array([[1.0, -1.0], [2.0, -2.0], [0.0, 0.0], [0.0, 0.0], [5.0, -5.0], [0.0, 0.0]])
+        present = np.array([1, 1, 0, 0, 1, 0], dtype=bool)
+        filled = interpolate_missing(values, present)
+        np.testing.assert_allclose(filled[:, 0], [1, 2, 3, 4, 5, 5])
+        np.testing.assert_allclose(filled[:, 1], [-1, -2, -3, -4, -5, -5])
+        self.assertEqual(values[2, 0], 0.0)  # the input is left alone
+        np.testing.assert_array_equal(interpolate_missing(values, np.zeros(6, dtype=bool)), values)
 
 
 def write_export(root: Path, episodes=2, rows=400):
@@ -219,9 +231,10 @@ class PrepareSplitTest(unittest.TestCase):
             command = np.stack(table["action"].to_numpy())[:, 125]
             source_command = np.stack(source["action"].to_numpy())[:, 125]
             self.assertEqual(source_command[244:253].tolist(), [0.0] * 8 + [1.0])  # 245 .. 251 are not recorded
-            self.assertEqual(command[np.isin(frames, np.arange(244, 253))].tolist(), [0.0] + [1.0] * 8)
+            # the previous recorded command (open) until the first recorded close at 252
+            self.assertEqual(command[np.isin(frames, np.arange(244, 253))].tolist(), [0.0] * 8 + [1.0])
             left = np.stack(table["action"].to_numpy())[:, 101:107]
-            np.testing.assert_allclose(left[frames == 40], np.stack(source["action"].to_numpy())[41:42, 101:107])
+            np.testing.assert_allclose(left[frames == 40], np.stack(source["action"].to_numpy())[39:40, 101:107])
 
     def test_plain_copy_is_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,0 +1,94 @@
+# QwenGR00T (Qwen3.5-2B, fully fine-tuned + GR00T flow DiT-B) predicting end-effector poses instead of joints:
+# the same data, model and schedule as starvla_qwen35_2b_gr00t_dit_g1_microwave_merged_dual_head_pose_handcmd_chunk100.yaml
+# (Qwen DiT dual head, val at 50000 in eval/g1_microwave/qwen_50000), with one head and new targets:
+#  * data g1-microwave-merged-dual-head-pose-handcmd-ee: add_ee_pose.py copy of the dual-head data, the wrist / foot
+#    poses and the torso orientation of the measured body_q appended to observation.state (ee_pose.py: forward
+#    kinematics of SONIC's g1_29dof.xml, pelvis frame)
+#  * action 62-D at t+1 .. t+100 (2.0 s at 50 Hz) = ee_pose 36 (left wrist, right wrist, left foot, right foot, each
+#    position 3 in units of 0.2 m + rot6d 6 relative to its own pose at t) + torso rot6d 6 (relative to t: the
+#    waist, which the wrist poses leave open) + hand commands 12 + pantilt 2 + heading-relative root rot6d 6 (data
+#    config g1_microwave_ee_root6d_obs_chunk100); no SONIC head. Back to joints: ee_ik.py (waist analytic from the
+#    torso, arms / legs by IK); checked in MuJoCo on recorded data (IK + SONIC tracks as well as the recorded joints)
+#  * state 43-D at t unchanged; Qwen on the 3 camera frames at t, 224 x 224
+run_id: starvla_qwen35_2b_dit_g1_microwave_merged_ee_pose_handcmd_chunk100_50k_b192_3gpu
+run_root_dir: /hrds/scratch/ygyu/checkpoints
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_g1_kimbap
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: QwenGR00T
+  qwenvl:
+    base_vlm: playground/Pretrained_models/Qwen/Qwen3.5-2B   # HRDS: /hrds/scratch/$USER/models/Qwen/Qwen3.5-2B
+    # fla Triton kernels recompile per sequence length -> pad prompts to a multiple of 64
+    pad_to_multiple_of: 64
+    attn_implementation: sdpa
+    torch_dtype: float32    # fully fine-tuned with ZeRO-0: no fp32 master copy otherwise
+  action_model:
+    action_model_type: DiT-B
+    action_dim: 62          # ee_pose 36 + torso rot6d 6 + hands 12 + pantilt 2 + root rot6d 6
+    state_dim: 43
+    action_horizon: 100     # 2.0 s at 50 Hz
+    max_seq_len: 1024
+    repeated_diffusion_steps: 8
+    num_inference_timesteps: 4
+    num_target_vision_tokens: 0
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /hrds/scratch/ygyu/data
+    data_mix: g1_microwave_ee_root6d_pose_handcmd_obs_chunk100
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}
+    preprocess_in_workers: true   # the Qwen processor (image patching + tokenization) runs in the workers: 0.73 s per step off the main process
+    lerobot_version: auto
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 64   # 64 x 3 GPUs = global 192; B300: 197 GiB peak at 64, 96 runs out of memory (job 11369)
+    load_all_data_for_training: true
+    obs_image_size: [224, 224]
+    delete_pause_frame: false
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 16
+    prefetch_factor: 4
+    cache_parquet_tables: false
+    in_order: false
+  val_data:   # not read by QwenGR00T (no trainer_eval_hook); kept so the HRDS launcher's override has a target
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /hrds/scratch/ygyu/data
+    data_mix: g1_microwave_ee_val_root6d_pose_handcmd_obs_chunk100
+    lerobot_version: auto
+    action_mode: abs
+    obs_image_size: [224, 224]
+    video_backend: torchcodec
+
+trainer:
+  max_train_steps: 50000
+  num_warmup_steps: 1000
+  save_interval: 2500      # the hrs QOS ends a job after 24 h: resume with --trainer.is_resume true
+  eval_interval: 500
+  learning_rate:
+    base: 1.0e-05           # qwen_vl_interface (full fine-tuning)
+    action_model: 1.0e-04
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  gradient_checkpointing: true
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0

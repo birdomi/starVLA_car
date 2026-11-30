@@ -5,6 +5,7 @@
 
 
 from dataclasses import dataclass, field
+import math
 
 import torch
 import torch.nn.functional as F
@@ -264,15 +265,65 @@ class FlowmatchingActionHead(nn.Module):
             else None
         )
 
-        self.action_encoder = ActionEncoder(
-            action_dim=config.action_dim,
-            hidden_size=self.input_embedding_dim,
-        )
-        self.action_decoder = MLP(
-            input_dim=self.model.config.output_dim,
-            hidden_dim=self.hidden_size,
-            output_dim=self.action_dim,
-        )
+        # ------------------------------------------------------------------
+        # action_heads ({name: width}, widths summing to action_dim): the action vector is several alternative
+        #   outputs (e.g. joint targets | SONIC commands). Each head has its own ActionEncoder (its noisy slice ->
+        #   DiT tokens) and decoder (DiT output -> its velocity slice); the DiT, state encoder and position
+        #   embedding are shared. A training sample denoises one head (forward(action_head=...)), so the heads
+        #   never see each other; predict_action(action_head=name) samples one head, the default every head, each
+        #   in its own run. action_head_weights ({name: weight}, default 1.0) weigh the per-head losses.
+        #   Without action_heads: one encoder / decoder over the whole vector, as before.
+        # ------------------------------------------------------------------
+        head_dims = {str(k): int(v) for k, v in dict(config.get("action_heads", None) or {}).items()}
+        self.action_heads, self.action_head_slices, self.action_head_weights = [], {}, []
+        if head_dims:
+            if any(width <= 0 for width in head_dims.values()) or sum(head_dims.values()) != self.action_dim:
+                raise ValueError(f"action_heads must list positive widths that sum to action_dim={self.action_dim}, "
+                                 f"got {head_dims}")
+            weights = dict(config.get("action_head_weights", None) or {})
+            if set(weights) - set(head_dims):
+                raise ValueError(f"action_head_weights names heads not in action_heads: {sorted(set(weights) - set(head_dims))}")
+            start = 0
+            for name, width in head_dims.items():
+                self.action_heads.append(name)
+                self.action_head_slices[name] = (start, start + width)
+                self.action_head_weights.append(float(weights.get(name, 1.0)))
+                start += width
+            self.action_encoders = nn.ModuleDict(
+                {name: ActionEncoder(action_dim=width, hidden_size=self.input_embedding_dim) for name, width in head_dims.items()}
+            )
+            self.action_decoders = nn.ModuleDict(
+                {name: MLP(input_dim=self.model.config.output_dim, hidden_dim=self.hidden_size, output_dim=width)
+                 for name, width in head_dims.items()}
+            )
+        else:
+            self.action_encoder = ActionEncoder(
+                action_dim=config.action_dim,
+                hidden_size=self.input_embedding_dim,
+            )
+            self.action_decoder = MLP(
+                input_dim=self.model.config.output_dim,
+                hidden_dim=self.hidden_size,
+                output_dim=self.action_dim,
+            )
+        self.last_head_losses = {}
+
+        # ------------------------------------------------------------------
+        # token_fsq ({levels: L, predict: x1, min_one_minus_t: 0.05}): finite scalar quantization of the DiT output
+        #   tokens (one per action step, output_dim wide) before the action decoder, per dimension as SONIC's
+        #   motion token: tanh(h + shift) * (L - 1)(1 + 1e-3) / 2 - offset, rounded (straight-through gradient),
+        #   / (L // 2) -> L levels per dimension (L = 32: k / 16, k = -16 .. 15, offset 0.5 for an even L).
+        #   predict x1: the decoder reads the quantized token as the clean action chunk x1 (a discrete action code,
+        #   the same at every denoising step once converged) and the velocity is (x1_hat - x_t) / (1 - t), 1 - t
+        #   clamped at min_one_minus_t; the loss stays the velocity MSE against x1 - noise.
+        # ------------------------------------------------------------------
+        fsq = dict(config.get("token_fsq", None) or {})
+        self.token_fsq_levels = int(fsq.get("levels", 0) or 0)
+        self.token_fsq_x1 = bool(self.token_fsq_levels) and str(fsq.get("predict", "x1")) == "x1"
+        self.token_fsq_min_one_minus_t = float(fsq.get("min_one_minus_t", 0.05))
+        if self.token_fsq_levels == 1 or self.token_fsq_levels < 0:
+            raise ValueError("token_fsq.levels must be >= 2")
+        self.last_token_stats = {}
 
         # ------------------------------------------------------------------
         # future_tokens: learnable query tokens prepended before the action
@@ -313,6 +364,67 @@ class FlowmatchingActionHead(nn.Module):
     def prepare_input(self, batch: dict) -> BatchFeature:
         return BatchFeature(data=batch)
 
+    def _encode_actions(self, actions, timesteps, action_head=None):
+        """Noisy actions [B, T, action_dim] -> DiT tokens [B, T, D]; with action_heads, row b through the encoder of
+        head action_head[b], which reads that head's slice only."""
+        if not self.action_heads:
+            return self.action_encoder(actions, timesteps)
+        features = None
+        for index, name in enumerate(self.action_heads):
+            rows = (action_head == index).nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            start, end = self.action_head_slices[name]
+            encoded = self.action_encoders[name](actions[rows, :, start:end], timesteps[rows])
+            if features is None:
+                features = encoded.new_zeros(actions.shape[0], actions.shape[1], encoded.shape[-1])
+            features = features.index_copy(0, rows, encoded)
+        return features
+
+    def _quantize_tokens(self, tokens):
+        """token_fsq: [B, L, D] DiT output -> the same shape on the L-level grid of every dimension (fp32 math)."""
+        levels = self.token_fsq_levels
+        half_l = (levels - 1) * (1 + 1e-3) / 2
+        offset = 0.5 if levels % 2 == 0 else 0.0
+        shift = math.atanh(offset / half_l)
+        with torch.autocast(device_type=tokens.device.type, enabled=False):
+            bounded = torch.tanh(tokens.float() + shift) * half_l - offset
+            codes = bounded + (torch.round(bounded) - bounded).detach()
+            if self.training:
+                with torch.no_grad():
+                    rounded = torch.round(bounded)
+                    self.last_token_stats = {
+                        "token_fsq/edge_fraction": float(((rounded <= -(levels // 2)) | (rounded >= levels - 1 - levels // 2)).float().mean()),
+                        "token_fsq/mean_abs_code": float(rounded.abs().mean()),
+                        "token_fsq/round_error": float((bounded - rounded).abs().mean()),
+                    }
+            return (codes / (levels // 2)).to(tokens.dtype)
+
+    def _x1_to_velocity(self, x1_hat, x_t, t):
+        """token_fsq predict x1: v = (x1_hat - x_t) / (1 - t), t a scalar or [B, 1, 1]."""
+        one_minus_t = (1 - t).clamp(min=self.token_fsq_min_one_minus_t) if torch.is_tensor(t) \
+            else max(1 - t, self.token_fsq_min_one_minus_t)
+        return (x1_hat - x_t) / one_minus_t
+
+    def _decode_actions(self, model_output, action_head=None):
+        """DiT output [B, L, D] -> velocity [B, L, action_dim] (with token_fsq predict x1: the clean action);
+        with action_heads, row b holds head action_head[b]'s slice only (zeros elsewhere)."""
+        if self.token_fsq_levels:
+            model_output = self._quantize_tokens(model_output)
+        if not self.action_heads:
+            return self.action_decoder(model_output)
+        out = None
+        for index, name in enumerate(self.action_heads):
+            rows = (action_head == index).nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            start, end = self.action_head_slices[name]
+            decoded = F.pad(self.action_decoders[name](model_output[rows]), (start, self.action_dim - end))
+            if out is None:
+                out = decoded.new_zeros(model_output.shape[0], model_output.shape[1], self.action_dim)
+            out = out.index_copy(0, rows, decoded)
+        return out
+
     def forward(
         self,
         vl_embs: torch.Tensor,
@@ -321,14 +433,19 @@ class FlowmatchingActionHead(nn.Module):
         encoder_attention_mask=None,
         progress: torch.Tensor = None,
         memory_states: torch.Tensor = None,
+        action_head: torch.Tensor = None,
     ):
         """
         vl_embs: shape (B, seq_length, feature_dim)
         actions: shape (B, action_horizon, action_dim)
         progress: shape (B,) episode progress t / T_episode; required iff the DiT has progress_cond
         memory_states: shape (B, N_mem, memory_dim) history memory; required iff the DiT has memory_cond
+        action_head: long (B,) index into action_heads of the head each sample denoises; with action_heads and
+            None, every head equally often in the batch, at random. The per-head losses land in last_head_losses.
         """
         device = vl_embs.device
+        if self.action_heads and action_head is None:
+            action_head = torch.randperm(actions.shape[0], device=device) % len(self.action_heads)
 
         # Embed noised action trajectory.
         noise = torch.randn(actions.shape, device=actions.device, dtype=actions.dtype)
@@ -340,7 +457,7 @@ class FlowmatchingActionHead(nn.Module):
 
         # Convert (continuous) t -> discrete if needed
         t_discretized = (t[:, 0, 0] * self.num_timestep_buckets).long()
-        action_features = self.action_encoder(noisy_trajectory, t_discretized)
+        action_features = self._encode_actions(noisy_trajectory, t_discretized, action_head)
 
         # embed state
         state_features = self.state_encoder(state) if state is not None else None
@@ -367,12 +484,23 @@ class FlowmatchingActionHead(nn.Module):
             progress=progress,
             memory_states=memory_states,
         )
-        pred = self.action_decoder(model_output)
+        pred = self._decode_actions(model_output, action_head)
         pred_actions = pred[:, -actions.shape[1] :]
+        if self.token_fsq_x1:
+            pred_actions = self._x1_to_velocity(pred_actions, noisy_trajectory, t)
 
         # Slice out only the action portion of pred and target.
-        loss = ((pred_actions - velocity) ** 2).mean()
-        return loss
+        if not self.action_heads:
+            return ((pred_actions - velocity) ** 2).mean()
+        # a sample counts for its own head only: per head, the mean over its samples and its slice
+        error = (pred_actions - velocity) ** 2
+        head_losses = []
+        for index, name in enumerate(self.action_heads):
+            start, end = self.action_head_slices[name]
+            own = (action_head == index).to(error.dtype)
+            head_losses.append((error[..., start:end].mean(dim=(1, 2)) * own).sum() / own.sum().clamp(min=1.0))
+        self.last_head_losses = {name: float(loss.detach()) for name, loss in zip(self.action_heads, head_losses)}
+        return sum(weight * loss for weight, loss in zip(self.action_head_weights, head_losses))
 
     @torch.no_grad()
     def predict_action(
@@ -382,7 +510,35 @@ class FlowmatchingActionHead(nn.Module):
         encoder_attention_mask=None,
         progress: torch.Tensor = None,
         memory_states: torch.Tensor = None,
+        action_head: str = None,
     ) -> torch.Tensor:
+        """With action_heads: action_head=name samples that head alone (the other slices of the result are NaN);
+        None samples every head, each in its own run (the batch repeated once per head) -> [B, T, action_dim]."""
+        if not self.action_heads:
+            if action_head:
+                raise ValueError("action_head needs framework.action_model.action_heads")
+            return self._sample(vl_embs, state, encoder_attention_mask, progress, memory_states)
+        head_names = [action_head] if action_head else self.action_heads
+        if any(name not in self.action_heads for name in head_names):
+            raise ValueError(f"action_head must be one of {self.action_heads}, got {action_head!r}")
+        batch_size, repeats = vl_embs.shape[0], len(head_names)
+
+        def repeat(x):
+            return None if x is None else x.repeat(repeats, *([1] * (x.dim() - 1)))
+
+        heads = torch.tensor([self.action_heads.index(name) for name in head_names], device=vl_embs.device)
+        actions = self._sample(
+            repeat(vl_embs), repeat(state), repeat(encoder_attention_mask), repeat(progress), repeat(memory_states),
+            action_head=heads.repeat_interleave(batch_size),  # [samples of the first head | of the second | ...]
+        )
+        merged = torch.full((batch_size, *actions.shape[1:]), float("nan"), dtype=actions.dtype, device=actions.device)
+        for run, name in enumerate(head_names):
+            start, end = self.action_head_slices[name]
+            merged[..., start:end] = actions[run * batch_size : (run + 1) * batch_size, :, start:end]
+        return merged
+
+    def _sample(self, vl_embs, state=None, encoder_attention_mask=None, progress=None, memory_states=None,
+                action_head=None):
         # Set initial actions as the sampled noise.
         batch_size = vl_embs.shape[0]
         device = vl_embs.device
@@ -404,7 +560,7 @@ class FlowmatchingActionHead(nn.Module):
 
             # Embed noised action trajectory.
             timesteps_tensor = torch.full(size=(batch_size,), fill_value=t_discretized, device=device)
-            action_features = self.action_encoder(actions, timesteps_tensor)
+            action_features = self._encode_actions(actions, timesteps_tensor, action_head)
             # Maybe add position embedding.
             if self.config.add_pos_embed:
                 pos_ids = torch.arange(action_features.shape[1], dtype=torch.long, device=device)
@@ -426,9 +582,11 @@ class FlowmatchingActionHead(nn.Module):
                 progress=progress,
                 memory_states=memory_states,
             )
-            pred = self.action_decoder(model_output)
+            pred = self._decode_actions(model_output, action_head)
 
             pred_velocity = pred[:, -self.action_horizon :]
+            if self.token_fsq_x1:
+                pred_velocity = self._x1_to_velocity(pred_velocity, actions, t_cont)
 
             # Update actions using euler integration.
             actions = actions + dt * pred_velocity

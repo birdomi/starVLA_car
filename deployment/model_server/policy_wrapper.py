@@ -74,6 +74,10 @@ class PolicyServerWrapper:
                 framework.qwen_vl_interface.to(torch.bfloat16)
             else:
                 framework = framework.to(torch.bfloat16)
+                # Cosmos3-Edge: the VAE encodes fp32 pixels outside autocast; it stays fp32
+                vae = getattr(getattr(framework, "backbone", None), "vae", None)
+                if vae is not None:
+                    vae.float()
         framework = framework.to(device).eval()
         self._framework = framework
 

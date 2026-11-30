@@ -68,7 +68,9 @@ class ObservationHistory:
         if past_frames < 0 or stride < 1 or max_camera_lag < 0:
             raise ValueError("invalid history length, stride, or camera lag")
         self.max_camera_lag = max_camera_lag
-        self.image_size = tuple(image_size)
+        # None / "native" (obs_image_size: native; the server reports no size): keep each camera's own resolution,
+        # the model fits the views to its canvas tiles
+        self.image_size = None if image_size is None or image_size == "native" else tuple(image_size)
         self.offsets = range(-past_frames * stride, 1, stride)
         self.frames = OrderedDict()
         self.first = None
@@ -93,7 +95,9 @@ class ObservationHistory:
             _vector(right_hand, 6, "right_hand"),
             _vector(pantilt, 2, "pantilt"),
         ))
-        self.frames[tick] = tuple(np.asarray(Image.fromarray(view).resize(self.image_size)) for view in views)
+        self.frames[tick] = tuple(
+            view if self.image_size is None else np.asarray(Image.fromarray(view).resize(self.image_size)) for view in views
+        )
         if self.first is None:
             self.first = tick
         self.state = state

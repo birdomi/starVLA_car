@@ -97,7 +97,7 @@ def main():
         client = WebsocketClientPolicy(host=args.policy_host, port=args.policy_port)
         metadata = client.get_server_metadata()
         mix = metadata.get("training_data_mix") or ""
-        dual_head = mix.startswith("g1_kimbap_dual_head")
+        dual_head = mix.startswith(("g1_kimbap_dual_head", "g1_microwave_dual_head"))
         native_tokens = mix.startswith("g1_kimbap_sonic_tokens") or (dual_head and args.action_head == "sonic")
         try:
             if not (dual_head or native_tokens or mix.startswith("g1_kimbap_3cam_joint")) or (

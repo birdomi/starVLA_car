@@ -1,0 +1,128 @@
+# The policy of ..._g1_kimbap_dual_separate_pose_handcmd_canvas320.yaml on the merged microwave dataset: all four G1
+# microwave exports (10-14 .. 11-18) deduplicated by merge_microwave_exports.py --fix-labels --table-side, 3087 train /
+# 172 val episodes, 14 instructions (put / take x sandwich, kimbap, croissant, hamburger x left / right table as
+# recorded; start button 30 s / 60 s). Left / right = the side of the table seen from the robot facing the microwave.
+# Cameras head_left (= the kimbap export's front_view) / wrist_left / wrist_right; the same canvas, heads and losses.
+# Global batch 192 = 64 x 3 GPUs, 50k steps (as the QwenGR00T baseline on the same data).
+# Shared Cosmos3-Edge DiT, one action token per control step (100 for the 2 s chunk) and two heads, each with its
+# own encoder (noisy action slice -> token) and its own decoder (token -> velocity slice):
+# "joint" (49-D joint / reference targets) and "sonic" (78-D: the native SONIC token 64 + Revo2 12 + pan/tilt 2).
+# A training sample denoises one of the two, picked at random (half of every batch each), so the heads do not see
+# each other: predict_action(action_head="joint" | "sonic") samples one alone, the default both, each on its own.
+# Each head includes its own left/right Revo2 and pan/tilt targets. ..._dual_head.yaml is the same policy with three
+# tokens per step (one per <= 64-D group, 300 in all) and a linear readout per group.
+# Data without the PLANNER / PLANNER_FROZEN rows (prepare_g1_kimbap.py --pose-only) and with the recorded hand
+# commands as the joint head's hand targets (--hand-commands): the 12 hand values of the two heads are then the same
+# numbers. The joins are eased in the measured joints / root; the tokens are as recorded.
+# Canvas: 320 x 320 instead of 768 x 256 (..._dual_separate_pose_handcmd.yaml is the same run with the three
+# 256 x 256 views side by side): front_view across the top, 320 x 180 (16:9, as recorded); the two wrist
+# views below it, 160 x 140 each, cut from the centre 548 of their 640 columns (no distortion).
+# 100 vision tokens per latent frame (768 x 256: 192); the prompt says aspect ratio 1,1.
+# Starts from the released Cosmos3-Edge weights (no checkpoint of an earlier run), both heads at loss weight 1.
+run_id: starvla_cosmos3edge_policy_video_past4_chunk100_g1_microwave_merged_dual_separate_pose_handcmd_canvas320_50k_b192_3gpu
+run_root_dir: /hrds/scratch/ygyu/checkpoints
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_g1_kimbap
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: Cosmos3EdgePolicy
+  world_model:
+    base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
+    view_layout: top_wide     # the first view (front_view) across the top, the wrist views side by side below
+    canvas_size: [320, 320]    # [H, W]; one token per 32 x 32 pixels
+    top_height: 180           # front_view 320 x 180; wrists 160 x 140 each
+    view_fit: crop            # centre-crop a view to its tile's aspect ratio, then resize
+    compile_vae_encoder: true   # float32 as before; the first training steps wait for torch.compile
+    view_point: auto          # 3 views -> concat_view
+    prompt_format: json
+    fps: 50                   # control rate of the action chunk
+    train_und_tower: false
+    train_gen_tower: true
+    gradient_checkpointing: false
+    # rows 30 / 31 as released: never trained (zero bias), weight std 0.077 / 0.014 = the scale of the trained rows
+    action_domain_id: 30    # not used for the actions here (action_heads); its scale sets the new encoders' initial scale
+    state_domain_id: 31     # the state token still enters through its projection row
+    action_head_init: keep
+    predict_future_video: true
+    past_frames: 4            # per camera; data config ..._past12x4_future12x4 = t-48, -36, -24, -12
+    future_frames: 4          # per camera: t+12, +24, +36, +48
+    video_fps: 4.166667       # = fps / 12: a future frame every 12 control steps
+    video_loss_weight: 1.0
+    eval_samples: 4
+    # the VAE decoder stays (no vae_encoder_only): the sample grids decode the generated latents
+  action_model:
+    action_dim: 127
+    # one token per step and one head per sample; per head an encoder Linear(dim -> 2048) -> SiLU ->
+    # Linear(2048 -> 2048) and a decoder Linear(2048 -> 2048) -> SiLU -> Linear(2048 -> dim)
+    action_heads: {joint: 49, sonic: 78}
+    action_loss_heads:
+      joint: {dim: 49, weight: 1.0}
+      sonic: {dim: 78, weight: 1.0}
+    state_dim: 43           # the same groups at t
+    action_horizon: 100     # 2.0 s at 50 Hz
+    use_state: true
+    repeated_diffusion_steps: 1   # every repeat is a full backbone pass
+    noise_shift: 3.0
+    num_inference_timesteps: 4
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /hrds/scratch/ygyu/data   # prepare_g1_kimbap.py --sonic-tokens --root-rotation --pose-only --hand-commands --src .../g1-microwave-merged --dst .../g1-microwave-merged-dual-head-pose-handcmd
+    data_mix: g1_microwave_dual_head_root6d_pose_handcmd_past12x4_future12x4_chunk100
+    emit_frame_meta: true   # frame_offsets: the framework splits the 27 images into past / observation / future by them
+    # = the world_model canvas: the workers cut the tiles from the full frames (needs emit_frame_meta)
+    clip_canvas: {layout: top_wide, canvas_size: [320, 320], top_height: 180, fit: crop}
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}   # one draw for all 27 images
+    lerobot_version: auto   # v2.0 from meta/info.json
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 64   # 64 x 3 GPUs = global 192
+    load_all_data_for_training: true
+    obs_image_size: native   # the cameras' own resolution: the canvas tiles are cut from the full frames
+    delete_pause_frame: false
+    # source mp4s are GOP 250 (a keyframe every 5 s): decode on the GPU, as in the local car runs
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 24
+    prefetch_factor: 2
+    cache_parquet_tables: false      # one small parquet per episode
+    in_order: false
+  val_data:   # fixed validation examples for trainer_eval_hook (main process, CPU decoding, training statistics)
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /hrds/scratch/ygyu/data
+    data_mix: g1_microwave_dual_head_val_root6d_pose_handcmd_past12x4_future12x4_chunk100   # 172 held-out episodes, all 14 instructions
+    emit_frame_meta: true
+    lerobot_version: auto
+    action_mode: abs
+    obs_image_size: native
+    video_backend: torchcodec
+
+trainer:
+  max_train_steps: 50000
+  num_warmup_steps: 1000
+  save_interval: 2500      # the hrs QOS ends a job after 24 h: resume with --trainer.is_resume true
+  eval_interval: 500
+  learning_rate:
+    base: 5.0e-05           # generation tower (incl. the action projections and the video head)
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0       # also keeps the other embodiments' projection rows as they are

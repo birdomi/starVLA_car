@@ -39,6 +39,7 @@ Key differences from the other WM4A frameworks (e.g. CosmoPredict2GR00T):
     samples that head alone (default: every head, each on its own).
 """
 
+import time
 import json
 import sys
 from pathlib import Path
@@ -64,6 +65,7 @@ from starVLA.model.framework.base_framework import baseframework
 from starVLA.model.framework.share_tools import merge_framework_config
 from starVLA.model.modules.world_model import get_world_model
 from starVLA.model.modules.world_model.Cosmos3Edge import Cosmos3EdgeCheckpointMixin
+from starVLA.model.modules.world_model.canvas import split_canvas
 from starVLA.model.tools import FRAMEWORK_REGISTRY
 from starVLA.training.trainer_utils.trainer_tools import resize_images
 
@@ -81,7 +83,7 @@ class Cosmos3EdgePolicyDefaultConfig:
             # Each camera view is resized to [H, W] (multiples of 32) and the views are
             # tiled into one canvas. One token per 32x32 pixels: 256x256 -> 64 tokens/view.
             "image_size": [256, 256],
-            "view_layout": "horizontal",  # "horizontal" | "grid"
+            "view_layout": "horizontal",  # "horizontal" | "grid" | "top_wide" (+ canvas_size, top_height, view_fit)
             "view_point": "auto",  # "auto" | ego_view | third_person_view | wrist_view | concat_view
             "prompt_format": "json",  # "json": structured caption Cosmos3 was trained on | "plain"
             # Control frequency (Hz) of the action chunk; sets the temporal spacing of action tokens.
@@ -198,6 +200,20 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         sends its frame buffer the same way. Examples without ``frame_offsets`` hold the current frame of every
         camera only.
         """
+        if "clip" in examples[0]:
+            # canvases from the dataloader (datasets.vla_data.clip_canvas; the training step takes them whole, see
+            # _stack_clips): back to the views, for the paths that take images (predict_action, the eval hook)
+            past, current, future = [], [], []
+            for example in examples:
+                frames = {
+                    int(step): [Image.fromarray(view) for view in split_canvas(
+                        np.asarray(canvas), int(example["clip_views"]), self.backbone.canvas_layout)]
+                    for step, canvas in zip(example["clip_offsets"], example["clip"])
+                }
+                past.append([frames[step] for step in sorted(frames) if step < 0])
+                current.append(frames[0])
+                future.append([frames[step] for step in sorted(frames) if step > 0])
+            return (past if past[0] else None), current, (future if future[0] else None)
         if "frame_offsets" not in examples[0]:
             return None, [example["image"] for example in examples], None
         past, current, future = [], [], []
@@ -257,6 +273,43 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
             self._check_clip(examples[0], need_future)
         return (past if self.past_frames else None), current, (future if need_future else None)
 
+    def _stack_clips(self, examples: List[dict], need_future: bool) -> Tuple[torch.Tensor, int, int]:
+        """Examples with the canvases composed by the dataloader (datasets.vla_data.clip_canvas) ->
+        (clips uint8 [B, T, H, W, 3] = the frames the model takes, oldest first; the number of them before the
+        observation; the number of views in a canvas)."""
+        self._check_clip(examples[0], need_future)
+        steps = [int(step) for step in examples[0]["clip_offsets"]]
+        keep = [
+            index for index, step in enumerate(steps)
+            if step == 0 or (step < 0 and self.past_frames) or (step > 0 and need_future)
+        ]
+        if any([int(step) for step in example["clip_offsets"]] != steps for example in examples):
+            raise ValueError("the examples of a batch hold clips at different frame offsets")
+        clips = torch.from_numpy(np.stack([np.asarray(example["clip"]) for example in examples]))
+        if len(keep) != len(steps):
+            clips = clips[:, keep]
+        return clips, sum(steps[index] < 0 for index in keep), int(examples[0]["clip_views"])
+
+    @staticmethod
+    @torch.no_grad()
+    def _jitter_clips(clips: torch.Tensor, examples: List[dict]) -> torch.Tensor:
+        """The examples' ColorJitter draws (datasets.vla_data.color_jitter_in_model: one per example, for all its
+        frames and views) applied to the clips uint8 [B, T, H, W, 3] on their device: torchvision's operations, as
+        the dataloader applies them per PIL image otherwise (within 1 / 255 per operation)."""
+        import torchvision.transforms.functional as TF
+
+        operations = (TF.adjust_brightness, TF.adjust_contrast, TF.adjust_saturation, TF.adjust_hue)
+        frames = clips.permute(0, 1, 4, 2, 3).float().div_(255.0)  # [B, T, 3, H, W] in [0, 1]
+        jittered = []
+        for clip, example in zip(frames, examples):
+            draw = example["color_jitter"]
+            for index in draw["order"]:
+                if draw["factors"][index] is not None:
+                    clip = operations[index](clip, float(draw["factors"][index]))
+            jittered.append(clip)
+        frames = torch.stack(jittered).mul_(255.0).round_().clamp_(0, 255).to(torch.uint8)
+        return frames.permute(0, 1, 3, 4, 2)
+
     def _stack_state(self, examples: List[dict], device) -> Optional[torch.Tensor]:
         if not self.use_state:
             return None
@@ -275,20 +328,39 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         return self.noise_shift * sigma / (1.0 + (self.noise_shift - 1.0) * sigma)
 
     def forward(self, examples: List[dict] = None, **kwargs) -> Tuple:
-        past_images, batch_images, future_images = self._clip_frames(examples, need_future=self.predict_future_video)
         instructions = [example["lang"] for example in examples]
         actions = [example["action"] for example in examples]
 
         # Step 1: World model input encoding (VAE latents + prompt tokens)
-        wm_inputs = self.backbone.build_inputs(
-            images=batch_images,
-            instructions=instructions,
-            num_action_frames=self.action_horizon,
-            future_images=future_images,
-            past_images=past_images,
-        )
+        encode_start = time.perf_counter()
+        if "clip" in examples[0]:  # canvases from the dataloader workers
+            clips, num_past, num_views = self._stack_clips(examples, need_future=self.predict_future_video)
+            if "color_jitter" in examples[0]:  # the dataloader left the augmentation to the GPU
+                clips = self._jitter_clips(clips.to(self.backbone._latents_mean.device), examples)
+            wm_inputs = self.backbone.build_inputs(
+                images=None,
+                instructions=instructions,
+                num_action_frames=self.action_horizon,
+                clips=clips,
+                num_past_frames=num_past,
+                num_views=num_views,
+            )
+        else:
+            past_images, batch_images, future_images = self._clip_frames(
+                examples, need_future=self.predict_future_video
+            )
+            wm_inputs = self.backbone.build_inputs(
+                images=batch_images,
+                instructions=instructions,
+                num_action_frames=self.action_horizon,
+                future_images=future_images,
+                past_images=past_images,
+            )
         future_latents = wm_inputs.pop("future_latents", None)  # [B, C, future_frames / 4, h, w]
         device = wm_inputs["input_ids"].device
+        if device.type == "cuda":
+            torch.cuda.synchronize(device)  # timing/encode: stacking the clips, the color jitter, the VAE, the tokenizer
+        encode_seconds = time.perf_counter() - encode_start
 
         actions = torch.from_numpy(np.array(actions, dtype=np.float32)).to(device)
         if actions.ndim != 3 or actions.shape[-1] != self.action_dim:
@@ -355,6 +427,7 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         else:
             action_loss = F.mse_loss(velocity, velocity_target)
         metrics["action_loss"] = action_loss
+        metrics["timing/encode"] = encode_seconds
         if video_target is not None:
             video_loss = F.mse_loss(wm_outputs.video_velocity.float(), self.backbone._patchify(video_target)[0])
             metrics["video_loss"] = float(video_loss.detach())
@@ -378,8 +451,9 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
             past_images = to_pil_preserve(past_images)
         instructions = [example["lang"] for example in examples]
 
+        # "native": the training frames reach the canvas at the cameras' own resolution (view_fit crops / resizes)
         train_obs_image_size = getattr(self.config.datasets.vla_data, "obs_image_size", None)
-        if train_obs_image_size:
+        if train_obs_image_size and train_obs_image_size != "native":
             batch_images = resize_images(batch_images, target_size=train_obs_image_size)
             if past_images is not None:
                 past_images = resize_images(past_images, target_size=train_obs_image_size)
@@ -525,7 +599,10 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         for i in range(len(examples)):
             rows.append(np.concatenate([observed[i], *recorded[i]], axis=1))
             rows.append(np.concatenate([observed[i], *generated[i]], axis=1))
-        return {"metrics": metrics, "grid": np.concatenate(rows, axis=0)}
+        return {
+            "metrics": metrics, "grid": np.concatenate(rows, axis=0),
+            "actions": {"predicted": np.asarray(outputs["normalized_actions"], dtype=np.float32), "recorded": actions},
+        }
 
     def trainer_eval_hook(self, get_batch, step: int, output_dir: str, is_main: bool = True) -> Dict[str, float]:
         """Called by the trainer on every rank each eval_interval. Joint video + action models write
@@ -548,6 +625,14 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         grid.resize((grid.width // 2, grid.height // 2), Image.BILINEAR).save(out_dir / f"step_{step:07d}.png")
         with open(out_dir / f"step_{step:07d}.json", "w") as f:
             json.dump({"metrics": result["metrics"], "lang": [example["lang"] for example in examples]}, f, indent=1)
+        # the action chunks (normalised, [B, horizon, action_dim]) and what identifies each example, to draw them later
+        arrays = dict(result["actions"])
+        if "state" in examples[0]:
+            arrays["state"] = np.stack([np.asarray(example["state"], dtype=np.float32) for example in examples])
+        for key in ("robot_tag", "sample_key", "lang"):
+            if key in examples[0]:
+                arrays[key] = np.array([str(example[key]) for example in examples])
+        np.savez(out_dir / f"step_{step:07d}_actions.npz", **arrays)
         return {f"eval/{key}": value for key, value in result["metrics"].items()}
 
 

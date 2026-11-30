@@ -1,0 +1,102 @@
+# Cosmos3-Edge policy that predicts the whole body as SMPL-X: UnifoLM_WBT + Omega-HOME + mncai G1 trash, every body
+# retargeted from the measured Unitree G1 (prepare_smplx30.py; data config g1_smplx30 in ../train_files/data_registry).
+#   * input   the head camera at t (30 fps data) + the instruction + the SMPL-X at t (178-D) through one linear layer
+#             (a linear state encoder) as one clean token
+#   * output  50 action tokens (t+1 .. t+50, 1.67 s at 30 fps), each read by one linear decoder into that frame's
+#             178-D SMPL-X velocity: flow matching as the other Cosmos3 runs (noisy SMPL-X -> one linear encoder per
+#             token), denoised in num_inference_timesteps backbone passes
+#   * the windows are in the observed frame's heading (SMPLXCurrentFrame): no episode-start heading / position
+# No video prediction, no past frames. Starts from the released Cosmos3-Edge weights.
+run_id: starvla_cosmos3edge_policy_smplx30_unifolm_omega_mncai_chunk50_lr1e-4const_b256_2gpu
+run_root_dir: /hrds/scratch/ygyu/checkpoints
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_smplx
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: Cosmos3EdgePolicy
+  world_model:
+    base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
+    view_layout: horizontal
+    image_size: [256, 320]    # [H, W]: 80 vision tokens; 4:3 (UnifoLM, mncai) and 16:9 (Omega) centre-cropped to 5:4
+    view_fit: crop
+    compile_vae_encoder: true
+    view_point: auto          # one view -> ego_view
+    prompt_format: json
+    fps: 30                   # the SMPL-X frames of the action chunk
+    train_und_tower: false
+    train_gen_tower: true
+    gradient_checkpointing: false
+    action_domain_id: 30      # unused by the actions (action_heads); its scale sets the new layers' initial scale
+    state_domain_id: 31       # unused: the 178-D state has its own linear encoder
+    action_head_init: keep
+    predict_future_video: false
+    past_frames: 0
+    eval_samples: 4
+  action_model:
+    action_dim: 178
+    action_heads: {smplx: 178}   # one token per frame
+    head_layers: linear          # encoder Linear(178 -> 2048), decoder Linear(2048 -> 178)
+    state_dim: 178               # > 64: a linear state encoder Linear(178 -> 2048)
+    action_horizon: 50           # 1.67 s at 30 fps
+    use_state: true
+    repeated_diffusion_steps: 1
+    noise_shift: 3.0
+    num_inference_timesteps: 4
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /hrds/scratch/ygyu/data   # smplx30/ = prepare_smplx30.py output
+    data_mix: g1_smplx30
+    balance_dataset_weights: true   # every dataset in proportion to its frames (one entry per UnifoLM repo)
+    emit_frame_meta: false
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}
+    lerobot_version: auto   # UnifoLM v3.0, Omega / mncai v2.0
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 128   # 128 x 2 GPUs = global 256
+    load_all_data_for_training: true
+    obs_image_size: native
+    delete_pause_frame: false
+    video_backend: torchcodec   # CPU: UnifoLM AV1 has a keyframe every 2 frames, the re-encoded H.264 every 15
+    num_workers: 24
+    prefetch_factor: 2
+    cache_parquet_tables: true   # UnifoLM: 50 episodes per data file
+    in_order: false
+  val_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /hrds/scratch/ygyu/data
+    data_mix: g1_smplx30_val    # every 50th episode of every dataset
+    emit_frame_meta: false
+    lerobot_version: auto
+    action_mode: abs
+    obs_image_size: native
+    video_backend: torchcodec
+
+trainer:
+  max_train_steps: 1000000   # open-ended: stopped by hand (constant lr, so the length does not shape the schedule)
+  num_warmup_steps: 1000
+  save_interval: 2500      # the hrs QOS ends a job after 24 h: the next job resumes (--trainer.is_resume true)
+  eval_interval: 500
+  learning_rate:
+    base: 1.0e-04
+  lr_scheduler_type: constant_with_warmup   # 1e-4 after the 1k warmup steps, fixed
+  scheduler_specific_kwargs: {}
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0

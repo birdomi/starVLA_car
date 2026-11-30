@@ -642,7 +642,7 @@ class VLATrainer(TrainerUtils):
 
             if self._nonfinite_skips is not None and not torch.isfinite(total_loss.detach()):
                 logger.warning(f"rank {self.accelerator.process_index}: non-finite loss {float(total_loss)} at step "
-                               f"{self.completed_steps + 1}, instructions {[ex.get('lang') for ex in batch_vla][:8]}",
+                               f"{self.completed_steps + 1}, instructions {[ex.get('lang') for ex in (getattr(batch_vla['examples'], 'items', []) if isinstance(batch_vla, dict) else batch_vla)][:8]}",
                                main_process_only=False)
 
             # Grad-norm probe: under DeepSpeed, accelerator.backward() runs

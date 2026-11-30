@@ -278,8 +278,11 @@ class Qwen_GR00T(baseframework):
             mse_score = (torch.linalg.norm(diff) / pred_eval.numel()).item()  # legacy: L2/N, scales with 1/sqrt(batch)
             action_rmse = diff.pow(2).mean().sqrt().item()  # batch-size invariant
 
+        head_metrics = {f"{name}_action_loss": loss for name, loss in self.action_model.last_head_losses.items()}
         return {
             "action_loss": action_loss,
+            **head_metrics,  # framework.action_model.action_heads: the loss of every head on its own samples
+            **getattr(self.action_model, "last_token_stats", {}),  # framework.action_model.token_fsq
             "timing/preprocess": preprocess_time,
             "timing/vlm_fwd": vlm_time,
             "timing/head_fwd": head_time,
@@ -341,8 +344,10 @@ class Qwen_GR00T(baseframework):
 
         # Step 4: Action Expert Forward
         with torch.autocast("cuda", dtype=torch.float32):
+            # action_heads: kwargs action_head=name samples that head alone (other slices NaN), default every head
             pred_actions = self.action_model.predict_action(
-                last_hidden, state, encoder_attention_mask=backbone_attention_mask, progress=progress
+                last_hidden, state, encoder_attention_mask=backbone_attention_mask, progress=progress,
+                action_head=kwargs.get("action_head"),
             )  # (B, chunk_len, action_dim)
 
         normalized_actions = pred_actions.detach().cpu().numpy()

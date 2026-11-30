@@ -36,8 +36,10 @@ def build_image_content(images, frame_tags=None):
 
 
 class QwenVLPreprocessCollate:
-    def __init__(self, processor, cot_prompt: str | None = None, frame_tags=None):
+    def __init__(self, processor, cot_prompt: str | None = None, frame_tags=None, pad_to_multiple_of=None):
         self.processor = processor
+        # framework.qwenvl.pad_to_multiple_of, as build_qwenvl_inputs: Qwen3.5's fla kernels recompile per length
+        self.pad_to_multiple_of = pad_to_multiple_of
         self.cot_prompt = cot_prompt
         # Optional text tag placed before each image when a sample carries
         # several frames (e.g. ["Previous frame, 0.5 seconds ago:", "Current frame:"]).
@@ -51,6 +53,7 @@ class QwenVLPreprocessCollate:
             content.append({"type": "text", "text": prompt})
             messages.append([{"role": "user", "content": content}])
         inputs = self.processor.apply_chat_template(
-            messages, tokenize=True, padding=True, add_generation_prompt=True, return_dict=True, return_tensors="pt"
+            messages, tokenize=True, padding=True, pad_to_multiple_of=self.pad_to_multiple_of,
+            add_generation_prompt=True, return_dict=True, return_tensors="pt",
         )
         return {"qwen_inputs": dict(inputs), "examples": ExampleList(batch)}

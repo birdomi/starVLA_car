@@ -14,7 +14,9 @@ variant uses the recorded native motion token and auxiliary commands.
 
 from starVLA.dataloader.gr00t_lerobot.datasets import ModalityConfig
 from starVLA.dataloader.gr00t_lerobot.embodiment_tags import EmbodimentTag
-from examples.realRobots.G1_microwave_kimbap.root_action_transform import RelativeRootActionWindow
+from examples.realRobots.G1_microwave_kimbap.root_action_transform import (
+    ClipToRange, RelativeActionWindow, RelativeRootActionWindow,
+)
 from starVLA.dataloader.gr00t_lerobot.transform.base import ComposedModalityTransform
 from starVLA.dataloader.gr00t_lerobot.transform.state_action import StateActionToTensor, StateActionTransform
 
@@ -171,7 +173,108 @@ class G1KimbapDualHeadChunk100DataConfig(G1KimbapJointRoot6DChunk100DataConfig):
         return G1KimbapJointRoot6DChunk100DataConfig._mode(key)
 
 
+class G1KimbapDualHeadObsChunk100DataConfig(G1KimbapDualHeadChunk100DataConfig):
+    """The same 127-D targets (joint 49 + SONIC 78, t+1 .. t+100) with the observation frame t only (no past /
+    future video): the input of the VLM + DiT policies (QwenGR00T), which see the three cameras at t."""
+
+    video_indices = [0]
+
+
+class G1MicrowaveDualHeadChunk100DataConfig(G1KimbapDualHeadChunk100DataConfig):
+    """The dual-head targets of G1KimbapDualHeadChunk100DataConfig on the merged microwave dataset
+    (merge_microwave_exports.py: all four exports deduplicated, 14 instructions: put / take x {sandwich, kimbap,
+    croissant, hamburger} x {left, right} table as present, and the two start-button presses). The merged dataset names
+    the cameras head_left / wrist_left / wrist_right (head_left = the 11-16 export's front_view)."""
+
+    video_keys = ["video.head_left", "video.wrist_left", "video.wrist_right"]
+
+    # The SONIC head's pan/tilt target is the recorded command (action[143:145]), the joint head's the measured
+    # angle (observation.state[52:54]). The head stops at its range (measured min/max of the merged train set: pan
+    # -0.604 .. 0.752, tilt -0.775 .. 0.187 rad) while the operator's tilt command goes on down to -1.19 (q01): 72%
+    # of the frames command below -0.78. Clip the command to the measured range, so both heads learn the same
+    # reachable pan/tilt (the normalization statistics stay the raw command's).
+    sonic_pantilt_low = [-0.604, -0.775]
+    sonic_pantilt_high = [0.752, 0.187]
+
+    def transform(self):
+        transforms = super().transform()
+        transforms.transforms.insert(
+            0, ClipToRange(apply_to=["action.sonic_pantilt"], low=self.sonic_pantilt_low, high=self.sonic_pantilt_high)
+        )
+        return transforms
+
+
+class G1MicrowaveDualHeadObsChunk100DataConfig(G1MicrowaveDualHeadChunk100DataConfig):
+    """The same targets with the observation frame t only: the input of the VLM + DiT policies (QwenGR00T)."""
+
+    video_indices = [0]
+
+
+class G1MicrowaveEEObsChunk100DataConfig(G1KimbapJointRoot6DChunk100DataConfig):
+    """End-effector targets instead of joints, one head (add_ee_pose.py data, observation frame t only):
+      * action 62-D at t+1 .. t+100 = ee_pose 36 (left wrist, right wrist, left foot, right foot: position 3 in units
+        of 0.2 m + rot6d 6, each relative to its own pose at t in the pelvis frame) + torso_rot6d 6 (the torso
+        orientation in the pelvis frame relative to t: the waist, which the wrist poses leave open) + hand commands
+        12 + pantilt 2 + heading-relative root rot6d 6
+      * state 43-D at t unchanged (body_q, hands, pantilt)
+    Back to joints (ee_ik.py): the waist from torso_rot6d analytically, then arms and legs by IK on the wrist / foot
+    poses. ee_pose / torso_rot6d / root_rot6d are not normalized (relative, already O(1)); hands min_max, pantilt q99."""
+
+    video_keys = ["video.head_left", "video.wrist_left", "video.wrist_right"]
+    video_indices = [0]
+    action_keys = ["action.ee_pose", "action.torso_rot6d", "action.left_hand", "action.right_hand", "action.pantilt",
+                   "action.root_rot6d"]
+    action_key_dims = dict(zip(action_keys, (36, 6, 6, 6, 2, 6)))
+
+    @staticmethod
+    def _mode(key: str) -> str | None:
+        if key in ("action.ee_pose", "action.torso_rot6d", "action.root_rot6d"):
+            return None
+        return G1KimbapJointDataConfig._mode(key)
+
+    def transform(self):
+        transforms = G1KimbapJointDataConfig.transform(self)
+        transforms.transforms.insert(0, RelativeActionWindow(apply_to=[], action_keys=self.action_keys))
+        return transforms
+
+
+class G1TrashSMPLXObsChunk100DataConfig(G1KimbapJointDataConfig):
+    """mncai G1 Dex3 trash (prepare_mncai_smplx.py, 50 Hz): the whole body as SMPL-X, retargeted from the robot.
+      * action 178-D at t+1 .. t+100 (2 s) = observation.smplx: global_orient 3, body_pose 63, jaw / eyes 9 (0),
+        hands 90, transl 3, expression 10 (0); axis-angle in radians, not normalized (already O(1); the constant
+        jaw / eye / expression channels would make min_max / q99 divide by zero)
+      * state 178-D at t, the same vector
+      * camera: ego_view (head), frame t only"""
+
+    video_keys = ["video.ego_view"]
+    video_indices = [0]
+    state_keys = ["state.smplx"]
+    action_keys = ["action.smplx"]
+    state_key_dims = {"state.smplx": 178}
+    action_key_dims = {"action.smplx": 178}
+    action_indices = list(range(1, 101))
+
+    def modality_config(self):
+        config = super().modality_config()
+        config["video"] = ModalityConfig(delta_indices=self.video_indices, modality_keys=self.video_keys)
+        return config
+
+    @staticmethod
+    def _mode(key: str) -> str | None:
+        return None
+
+    def transform(self):
+        return ComposedModalityTransform(
+            transforms=[StateActionToTensor(apply_to=self.state_keys), StateActionToTensor(apply_to=self.action_keys)]
+        )
+
+
 ROBOT_TYPE_CONFIG_MAP = {
+    "g1_trash_smplx_obs_chunk100": G1TrashSMPLXObsChunk100DataConfig(),
+    "g1_microwave_ee_root6d_obs_chunk100": G1MicrowaveEEObsChunk100DataConfig(),
+    "g1_microwave_dual_head_root6d_obs_chunk100": G1MicrowaveDualHeadObsChunk100DataConfig(),
+    "g1_microwave_dual_head_root6d_past12x4_future12x4_chunk100": G1MicrowaveDualHeadChunk100DataConfig(),
+    "g1_kimbap_dual_head_root6d_obs_chunk100": G1KimbapDualHeadObsChunk100DataConfig(),
     "g1_kimbap_dual_head_root6d_past12x4_future12x4_chunk100": G1KimbapDualHeadChunk100DataConfig(),
     "g1_kimbap_3cam_joint_root6d_past12x4_future12x4_chunk100": G1KimbapJointRoot6DChunk100DataConfig(),
     "g1_kimbap_sonic_tokens_past12x4_future12x4": G1KimbapSonicTokenDataConfig(),
@@ -183,6 +286,24 @@ ROBOT_TYPE_CONFIG_MAP = {
 }
 
 DATASET_NAMED_MIXTURES = {
+    # prepare_mncai_smplx.py: 113 train / 5 val episodes (every 20th) of mncai/G1_Dex3_Trash_LocoManipulation, SMPL-X 178-D
+    "g1_trash_smplx_obs_chunk100": [("G1_Dex3_Trash-smplx/train", 1.0, "g1_trash_smplx_obs_chunk100")],
+    "g1_trash_smplx_val_obs_chunk100": [("G1_Dex3_Trash-smplx/val", 1.0, "g1_trash_smplx_obs_chunk100")],
+    # merge_microwave_exports.py --fix-labels --table-side, then prepare_g1_kimbap.py --sonic-tokens --root-rotation
+    # --pose-only --hand-commands: 3087 train / 172 val episodes (49.8 / 2.9 h before the PLANNER rows are dropped)
+    "g1_microwave_dual_head_root6d_pose_handcmd_past12x4_future12x4_chunk100": [
+        ("g1-microwave-merged-dual-head-pose-handcmd/train", 1.0, "g1_microwave_dual_head_root6d_past12x4_future12x4_chunk100")],
+    "g1_microwave_dual_head_val_root6d_pose_handcmd_past12x4_future12x4_chunk100": [
+        ("g1-microwave-merged-dual-head-pose-handcmd/val", 1.0, "g1_microwave_dual_head_root6d_past12x4_future12x4_chunk100")],
+    # add_ee_pose.py copy of the dual-head data: wrist / foot poses appended to observation.state
+    "g1_microwave_ee_root6d_pose_handcmd_obs_chunk100": [
+        ("g1-microwave-merged-dual-head-pose-handcmd-ee/train", 1.0, "g1_microwave_ee_root6d_obs_chunk100")],
+    "g1_microwave_ee_val_root6d_pose_handcmd_obs_chunk100": [
+        ("g1-microwave-merged-dual-head-pose-handcmd-ee/val", 1.0, "g1_microwave_ee_root6d_obs_chunk100")],
+    "g1_microwave_dual_head_root6d_pose_handcmd_obs_chunk100": [
+        ("g1-microwave-merged-dual-head-pose-handcmd/train", 1.0, "g1_microwave_dual_head_root6d_obs_chunk100")],
+    "g1_microwave_dual_head_val_root6d_pose_handcmd_obs_chunk100": [
+        ("g1-microwave-merged-dual-head-pose-handcmd/val", 1.0, "g1_microwave_dual_head_root6d_obs_chunk100")],
     "g1_kimbap_dual_head_root6d_past12x4_future12x4_chunk100": [
         ("g1-microwave-kimbap-dual-head/train", 1.0, "g1_kimbap_dual_head_root6d_past12x4_future12x4_chunk100")],
     "g1_kimbap_dual_head_val_root6d_past12x4_future12x4_chunk100": [
@@ -203,6 +324,10 @@ DATASET_NAMED_MIXTURES = {
         ("g1-microwave-kimbap-dual-head-pose-handcmd/train", 1.0, "g1_kimbap_dual_head_root6d_past12x4_future12x4_chunk100")],
     "g1_kimbap_dual_head_val_root6d_pose_handcmd_past12x4_future12x4_chunk100": [
         ("g1-microwave-kimbap-dual-head-pose-handcmd/val", 1.0, "g1_kimbap_dual_head_root6d_past12x4_future12x4_chunk100")],
+    "g1_kimbap_dual_head_root6d_pose_handcmd_obs_chunk100": [
+        ("g1-microwave-kimbap-dual-head-pose-handcmd/train", 1.0, "g1_kimbap_dual_head_root6d_obs_chunk100")],
+    "g1_kimbap_dual_head_val_root6d_pose_handcmd_obs_chunk100": [
+        ("g1-microwave-kimbap-dual-head-pose-handcmd/val", 1.0, "g1_kimbap_dual_head_root6d_obs_chunk100")],
     "g1_kimbap_sonic_tokens_past12x4_future12x4": [
         ("g1-microwave-kimbap-sonic-tokens/train", 1.0, "g1_kimbap_sonic_tokens_past12x4_future12x4")],
     "g1_kimbap_sonic_tokens_val_past12x4_future12x4": [

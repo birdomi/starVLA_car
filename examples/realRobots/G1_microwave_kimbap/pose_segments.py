@@ -75,13 +75,31 @@ def blend_seams(state, seams, columns, quaternion=None, fps=50.0, max_speed=1.0)
 
 
 def fill_missing(values, present):
-    """Rows without a recorded value take the next recorded one (the last one, after the final recorded row)."""
+    """Rows without a recorded value keep the previous recorded one (the first one, before the first recorded row).
+
+    A teleop dropout (every VR field missing for ~7 ticks) zeroes the hand commands; the hand itself keeps its last
+    command, which is what the target should say too."""
     values = np.array(values)
     present = np.asarray(present, dtype=bool)
     if present.all() or not present.any():
         return values
     rows = np.arange(len(values))
-    following = np.minimum.accumulate(np.where(present, rows, len(values))[::-1])[::-1]
-    following = np.minimum(following, np.flatnonzero(present)[-1])
-    values[~present] = values[following[~present]]
+    previous = np.maximum.accumulate(np.where(present, rows, -1))
+    previous = np.maximum(previous, np.flatnonzero(present)[0])
+    values[~present] = values[previous[~present]]
+    return values
+
+
+def interpolate_missing(values, present):
+    """Rows without a valid value are interpolated linearly between the valid rows around them (held at the ends).
+
+    The pan/tilt reading drops to (0, 0) for single ticks (valid.pantilt false) and the pan/tilt command to (0, 0)
+    during teleop dropouts."""
+    values = np.array(values, dtype=np.float64)
+    present = np.asarray(present, dtype=bool)
+    if present.all() or not present.any():
+        return values
+    rows = np.arange(len(values))
+    for column in range(values.shape[1]):
+        values[~present, column] = np.interp(rows[~present], rows[present], values[present, column])
     return values

@@ -52,7 +52,8 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             from starVLA.dataloader.qwenvl_collate import QwenVLPreprocessCollate
             _proc = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm)
             _proc.tokenizer.padding_side = "left"
-            collate_fn = QwenVLPreprocessCollate(_proc, cot_prompt=vla_dataset_cfg.get("CoT_prompt", None), frame_tags=vla_dataset_cfg.get("frame_tags", None))
+            collate_fn = QwenVLPreprocessCollate(_proc, cot_prompt=vla_dataset_cfg.get("CoT_prompt", None), frame_tags=vla_dataset_cfg.get("frame_tags", None),
+                                                pad_to_multiple_of=cfg.framework.get("qwenvl", {}).get("pad_to_multiple_of", None))
         dataloader_kwargs = {
             "batch_size": cfg.datasets.vla_data.per_device_batch_size,
             "collate_fn": collate_fn,

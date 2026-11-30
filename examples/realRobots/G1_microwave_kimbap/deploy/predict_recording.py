@@ -13,10 +13,13 @@ import yaml
 
 from sonic_bridge import CAMERAS, ObservationHistory
 
+MERGED_CAMERAS = ("head_left", "wrist_left", "wrist_right")
+
 
 def read_recording(checkpoint, dataset, episode_index, tick):
     config = yaml.safe_load((checkpoint.parents[1] / "config.yaml").read_text())
-    world_model = config["framework"]["world_model"]
+    # Cosmos3EdgePolicy: past frames from framework.world_model; QwenGR00T / QwenGR00T_Regressor: the current frame only
+    world_model = config["framework"].get("world_model") or {"fps": 1, "past_frames": 0}
     stride = round(world_model["fps"] / world_model.get("video_fps", world_model["fps"]))
     size = config["datasets"]["vla_data"]["obs_image_size"]
     history = ObservationHistory(world_model.get("past_frames", 0), stride, image_size=size)
@@ -32,9 +35,11 @@ def read_recording(checkpoint, dataset, episode_index, tick):
         json.loads(line) for line in (dataset / "meta/tasks.jsonl").read_text().splitlines()
     )}
     frames = sorted({max(0, tick + offset) for offset in history.offsets})
+    # the merged microwave dataset names the cameras head_left / wrist_left / wrist_right (same order as CAMERAS)
+    keys = CAMERAS if CAMERAS[0] in modalities["video"] else MERGED_CAMERAS
     captures = {
-        name: cv2.VideoCapture(str(dataset / "videos" / chunk / modalities["video"][name]["original_key"] / f"{episode}.mp4"))
-        for name in CAMERAS
+        name: cv2.VideoCapture(str(dataset / "videos" / chunk / modalities["video"][key]["original_key"] / f"{episode}.mp4"))
+        for name, key in zip(CAMERAS, keys)
     }
     try:
         for frame in frames:
@@ -94,6 +99,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--policy-host", help="query an already running policy server")
     parser.add_argument("--policy-port", type=int, default=10093)
+    parser.add_argument("--bf16", action="store_true", help="local policy in bf16 (server_policy.py --use_bf16)")
     args = parser.parse_args()
     if args.recorded_sonic:
         capture = read_recorded_sonic_actions(args.dataset, args.episode, args.tick)
@@ -118,12 +124,12 @@ def main():
         from deployment.model_server.policy_wrapper import PolicyServerWrapper
 
         torch.manual_seed(0)
-        policy = PolicyServerWrapper(str(args.checkpoint))
+        policy = PolicyServerWrapper(str(args.checkpoint), use_bf16=args.bf16)
         start = time.perf_counter()
         actions = policy.predict_action([example])["actions"][0]
     inference_sec = time.perf_counter() - start
     np.savez(args.output, actions=actions, state=state, tick=args.tick, inference_sec=inference_sec)
-    print(f"Cosmos prediction {actions.shape} in {inference_sec:.3f} s saved to {args.output}")
+    print(f"Policy prediction {actions.shape} in {inference_sec:.3f} s saved to {args.output}")
 
 
 if __name__ == "__main__":

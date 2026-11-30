@@ -194,6 +194,8 @@ class Qwen_GR00T_Regressor(Qwen_GR00T):
             "action_rmse": action_rmse,
         }
         out.update(getattr(self.action_model, "last_wta_stats", {}))
+        # framework.action_model.action_heads: the loss of every head on its own samples
+        out.update({f"{name}_action_loss": loss for name, loss in getattr(self.action_model, "last_head_losses", {}).items()})
         return out
 
 

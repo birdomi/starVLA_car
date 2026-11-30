@@ -302,29 +302,93 @@ class RegressionActionHead(nn.Module):
         else:
             self.future_tokens = None
 
+        # action_heads ({name: width}, widths summing to action_dim), as in GR00T_ActionHeader: the action vector is
+        #   several alternative outputs (e.g. joint targets | SONIC commands). Each head has its own action queries
+        #   (in place of the flow head's per-head ActionEncoder) and its own decoder (DiT output -> its slice); the
+        #   DiT and the state encoder are shared. A training sample regresses one head (forward(action_head=...)),
+        #   so the heads never see each other; predict_action(action_head=name) runs one head, the default every
+        #   head, each in its own run. action_head_weights ({name: weight}, default 1.0) weigh the per-head losses.
+        #   Without action_heads: one query set / decoder over the whole vector, as before.
+        # shared_action_queries (with action_heads): one query set for every head, so the DiT tokens are the same for
+        #   every head and only the decoders differ; every sample then trains every head (its own slice of the loss
+        #   each) and predict_action decodes every head from one run.
+        head_dims = {str(k): int(v) for k, v in dict(config.get("action_heads", None) or {}).items()}
+        self.shared_action_queries = bool(config.get("shared_action_queries", False)) and bool(head_dims)
+        self.action_heads, self.action_head_slices, self.action_head_weights = [], {}, []
+        if head_dims:
+            if self.multi_windows:
+                raise ValueError("action_heads and multi_windows cannot be combined")
+            if any(width <= 0 for width in head_dims.values()) or sum(head_dims.values()) != self.action_dim:
+                raise ValueError(f"action_heads must list positive widths that sum to action_dim={self.action_dim}, "
+                                 f"got {head_dims}")
+            weights = dict(config.get("action_head_weights", None) or {})
+            if set(weights) - set(head_dims):
+                raise ValueError(f"action_head_weights names heads not in action_heads: {sorted(set(weights) - set(head_dims))}")
+            start = 0
+            for name, width in head_dims.items():
+                self.action_heads.append(name)
+                self.action_head_slices[name] = (start, start + width)
+                self.action_head_weights.append(float(weights.get(name, 1.0)))
+                start += width
+            del self.action_decoder
+            if not self.shared_action_queries:
+                del self.action_queries
+                self.head_queries = nn.ParameterDict(
+                    {name: nn.Parameter(torch.randn(self.num_slots, self.input_embedding_dim) * 0.02) for name in head_dims}
+                )
+            self.action_decoders = nn.ModuleDict(
+                {name: MLP(input_dim=self.model.config.output_dim, hidden_dim=self.hidden_size, output_dim=width)
+                 for name, width in head_dims.items()}
+            )
+        self.last_head_losses = {}
+
         self.config = config
 
     def prepare_input(self, batch: dict) -> BatchFeature:
         return BatchFeature(data=batch)
 
-    def _build_sa_embs(self, batch_size: int, state: torch.Tensor = None) -> torch.Tensor:
-        """Assemble [state | future_tokens | action_queries] along the sequence dim."""
+    def _build_sa_embs(self, batch_size: int, state: torch.Tensor = None, action_head: torch.Tensor = None) -> torch.Tensor:
+        """Assemble [state | future_tokens | action_queries] along the sequence dim; with action_heads, row b takes
+        the queries of head action_head[b]."""
         parts = []
         if state is not None and self.state_encoder is not None:
             parts.append(self.state_encoder(state))
         if self.future_tokens is not None:
             parts.append(self.future_tokens.weight.unsqueeze(0).expand(batch_size, -1, -1))
-        parts.append(self.action_queries.weight.unsqueeze(0).expand(batch_size, -1, -1))
+        if self.action_heads and not self.shared_action_queries:
+            queries = torch.stack([self.head_queries[name] for name in self.action_heads])  # (H, S, D)
+            parts.append(queries[action_head])
+        else:
+            parts.append(self.action_queries.weight.unsqueeze(0).expand(batch_size, -1, -1))
         return torch.cat(parts, dim=1)
 
-    def _run(self, vl_embs: torch.Tensor, state: torch.Tensor, encoder_attention_mask):
+    def _decode_actions(self, action_feats: torch.Tensor, action_head: torch.Tensor = None) -> torch.Tensor:
+        """DiT action features [B, S, D] -> actions [B, S, action_dim]; with action_heads, row b holds head
+        action_head[b]'s slice only (zeros elsewhere); action_head None decodes every head for every row."""
+        if not self.action_heads:
+            return self.action_decoder(action_feats)
+        if action_head is None:
+            return torch.cat([self.action_decoders[name](action_feats) for name in self.action_heads], dim=-1)
+        out = None
+        for index, name in enumerate(self.action_heads):
+            rows = (action_head == index).nonzero(as_tuple=True)[0]
+            if rows.numel() == 0:
+                continue
+            start, end = self.action_head_slices[name]
+            decoded = F.pad(self.action_decoders[name](action_feats[rows]), (start, self.action_dim - end))
+            if out is None:
+                out = decoded.new_zeros(action_feats.shape[0], action_feats.shape[1], self.action_dim)
+            out = out.index_copy(0, rows, decoded)
+        return out
+
+    def _run(self, vl_embs: torch.Tensor, state: torch.Tensor, encoder_attention_mask, action_head: torch.Tensor = None):
         """One DiT pass over the action slots.
 
         pred_actions: (B, num_slots, action_dim)
         action_feats: (B, num_slots, D)
         """
         B = vl_embs.shape[0]
-        sa_embs = self._build_sa_embs(B, state).to(dtype=vl_embs.dtype)
+        sa_embs = self._build_sa_embs(B, state, action_head).to(dtype=vl_embs.dtype)
 
         if self.use_window_experts:
             trunk = self.model(
@@ -349,7 +413,7 @@ class RegressionActionHead(nn.Module):
             encoder_attention_mask=encoder_attention_mask,
         )
         action_feats = model_output[:, -self.num_slots :]  # (B, S, D)
-        return self.action_decoder(action_feats), action_feats  # (B, S, A), (B, S, D)
+        return self._decode_actions(action_feats, action_head), action_feats  # (B, S, A), (B, S, D)
 
     def expand_targets(self, actions: torch.Tensor) -> torch.Tensor:
         """(B, action_horizon, A) dataset window -> (B, num_slots, A) slot targets."""
@@ -370,13 +434,42 @@ class RegressionActionHead(nn.Module):
             return F.mse_loss(pred, target)
         return self.l1_weight * F.l1_loss(pred, target) + self.l2_weight * F.mse_loss(pred, target)
 
+    def _per_sample_loss(self, pred: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+        """_regression_loss averaged per sample: (B, T, A) -> (B,)."""
+        d = pred - target
+        if self.loss_type == "l1":
+            return d.abs().mean(dim=(1, 2))
+        if self.loss_type == "mse":
+            return d.pow(2).mean(dim=(1, 2))
+        return self.l1_weight * d.abs().mean(dim=(1, 2)) + self.l2_weight * d.pow(2).mean(dim=(1, 2))
+
     def forward(
-        self, vl_embs: torch.Tensor, actions: torch.Tensor, state: torch.Tensor = None, encoder_attention_mask=None
+        self, vl_embs: torch.Tensor, actions: torch.Tensor, state: torch.Tensor = None, encoder_attention_mask=None,
+        action_head: torch.Tensor = None,
     ):
         """
         vl_embs: shape (B, seq_length, feature_dim)
         actions: shape (B, action_horizon, action_dim)
+        action_head: long (B,) index into action_heads of the head each sample regresses; with action_heads and
+            None, every head equally often in the batch, at random. The per-head losses land in last_head_losses.
         """
+        if self.action_heads:
+            if self.shared_action_queries:
+                action_head = None  # the same DiT tokens for every head: every sample trains every head
+            elif action_head is None:
+                action_head = torch.randperm(actions.shape[0], device=vl_embs.device) % len(self.action_heads)
+            pred, _ = self._run(vl_embs, state, encoder_attention_mask, action_head)
+            head_losses = []
+            for index, name in enumerate(self.action_heads):
+                start, end = self.action_head_slices[name]
+                own = (torch.ones(pred.shape[0], device=pred.device, dtype=pred.dtype) if action_head is None
+                       else (action_head == index).to(pred.dtype))
+                per_sample = self._per_sample_loss(pred[..., start:end], actions[..., start:end])
+                head_losses.append((per_sample * own).sum() / own.sum().clamp(min=1.0))
+            self.last_head_losses = {name: float(loss.detach()) for name, loss in zip(self.action_heads, head_losses)}
+            self.last_wta_stats = {}
+            return sum(weight * loss for weight, loss in zip(self.action_head_weights, head_losses))
+
         pred, _ = self._run(vl_embs, state, encoder_attention_mask)  # (B, S, A)
 
         if self.window_slices is not None:
@@ -410,10 +503,39 @@ class RegressionActionHead(nn.Module):
         vl_embs: torch.Tensor,
         state: torch.Tensor = None,
         encoder_attention_mask=None,
+        action_head: str = None,
         **kwargs,
     ) -> torch.Tensor:
-        pred, _ = self._run(vl_embs, state, encoder_attention_mask)
-        return pred
+        """With action_heads: action_head=name runs that head alone (the other slices of the result are NaN);
+        None runs every head, each in its own run (the batch repeated once per head) -> [B, T, action_dim]."""
+        if not self.action_heads:
+            if action_head:
+                raise ValueError("action_head needs framework.action_model.action_heads")
+            pred, _ = self._run(vl_embs, state, encoder_attention_mask)
+            return pred
+        head_names = [action_head] if action_head else self.action_heads
+        if any(name not in self.action_heads for name in head_names):
+            raise ValueError(f"action_head must be one of {self.action_heads}, got {action_head!r}")
+        if self.shared_action_queries:  # one run decodes every head
+            pred, _ = self._run(vl_embs, state, encoder_attention_mask)
+            for name in self.action_heads:
+                if name not in head_names:
+                    start, end = self.action_head_slices[name]
+                    pred[..., start:end] = float("nan")
+            return pred
+        batch_size, repeats = vl_embs.shape[0], len(head_names)
+
+        def repeat(x):
+            return None if x is None else x.repeat(repeats, *([1] * (x.dim() - 1)))
+
+        heads = torch.tensor([self.action_heads.index(name) for name in head_names], device=vl_embs.device)
+        pred, _ = self._run(repeat(vl_embs), repeat(state), repeat(encoder_attention_mask),
+                            heads.repeat_interleave(batch_size))  # [samples of the first head | of the second | ...]
+        merged = torch.full((batch_size, *pred.shape[1:]), float("nan"), dtype=pred.dtype, device=pred.device)
+        for run, name in enumerate(head_names):
+            start, end = self.action_head_slices[name]
+            merged[..., start:end] = pred[run * batch_size : (run + 1) * batch_size, :, start:end]
+        return merged
 
     @property
     def device(self):

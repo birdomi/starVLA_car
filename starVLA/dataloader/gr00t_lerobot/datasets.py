@@ -1094,19 +1094,30 @@ class LeRobotSingleDataset(Dataset):
         steps_filename = "steps_data_index.pkl"
         steps_path = self.dataset_path / "meta" / steps_filename
     
-        # ---------- try to read from cache  ----------
-        if steps_path.exists():
+        # ---------- try to read from cache: rank 0 decides for every rank ----------
+        # Every rank must take the same branch: a rank that found the file rank 0 had just written skipped the
+        # barrier below, and every later barrier then paired with the wrong one (a rank read the statistics cache
+        # before rank 0 had written it).
+        cached = None
+        if is_main() and steps_path.exists():
             try:
                 with open(steps_path, "rb") as f:
-                    cached_data = pickle.load(f)
-                return cached_data["steps"]
+                    cached = pickle.load(f)["steps"]
             except Exception as e:
                 # include EOFError / PickleError / KeyError
                 print(
                     f"[RANK {os.environ.get('RANK', 'NA')}] "
                     f"Failed to load cached steps ({e}), will rebuild."
                 )
-    
+        use_cache = [cached is not None]
+        if dist.is_initialized():
+            dist.broadcast_object_list(use_cache, src=0)
+        if use_cache[0]:
+            if is_main():
+                return cached
+            with open(steps_path, "rb") as f:
+                return pickle.load(f)["steps"]
+
         # ---------- only build by rank0  ----------
         if is_main():
             all_steps = self._get_all_steps_single_process()
@@ -1552,6 +1563,16 @@ class LeRobotSingleDataset(Dataset):
             out.append(img)
         return out
 
+    @staticmethod
+    def _color_jitter_draw(cfg: dict) -> dict:
+        """One ColorJitter draw as _color_jitter makes it: the order of the four operations and their factors."""
+        import torchvision.transforms as T
+
+        cj = T.ColorJitter(brightness=float(cfg.get("brightness", 0.0)), contrast=float(cfg.get("contrast", 0.0)),
+                           saturation=float(cfg.get("saturation", 0.0)), hue=float(cfg.get("hue", 0.0)))
+        order, b, c, s, h = cj.get_params(cj.brightness, cj.contrast, cj.saturation, cj.hue)
+        return {"order": [int(i) for i in order], "factors": [b, c, s, h]}  # factors[i]: operation i, None = off
+
     def _pack_sample(self, data: dict, trajectory_id: int = None, base_index: int = None) -> dict:
         """Pack transformed modality data into training sample format."""
         # Every frame of the video window (delta_indices order, oldest first)
@@ -1561,16 +1582,26 @@ class LeRobotSingleDataset(Dataset):
         # a 16:9 size such as [352, 192] keeps the aspect ratio of 640x360 video.
         step_images = []
         size = self.data_cfg.get("obs_image_size", None) if self.data_cfg is not None else None
-        size = (int(size[0]), int(size[-1])) if size else (224, 224)
+        # obs_image_size: native keeps the cameras' own resolution (a clip_canvas / the model fits them to its tiles)
+        native = isinstance(size, str) and size == "native"
+        size = None if native else ((int(size[0]), int(size[-1])) if size else (224, 224))
         for video_key in self.modality_keys["video"]:
             for image in data[video_key]:
-                step_images.append(Image.fromarray(image).resize(size))
+                step_images.append(Image.fromarray(image) if native else Image.fromarray(image).resize(size))
         # Optional photometric augmentation (datasets.<split>.color_jitter: {brightness, contrast, saturation, hue},
         # torchvision ColorJitter ranges). ONE random draw per sample, applied to every camera and every time offset,
         # i.e. a global exposure / white-balance shift as between the collection and a deployment camera setup.
         # Only the split that lists the key is augmented (the val split / eval scripts never do).
+        # color_jitter_in_model: true leaves the images as they are and sends the draw with the sample
+        # ("color_jitter"): the model applies it to the batch on the GPU (Cosmos3EdgePolicy, with clip_canvas).
         jitter = self.data_cfg.get("color_jitter", None) if self.data_cfg is not None else None
-        if jitter:
+        jitter_draw, jitter_canvases = None, None
+        canvas_cfg = self.data_cfg.get("clip_canvas", None) if self.data_cfg is not None else None
+        if jitter and self.data_cfg.get("color_jitter_in_model", False) not in ["False", False]:
+            jitter_draw = self._color_jitter_draw(jitter)
+        elif jitter and canvas_cfg and not isinstance(canvas_cfg, str):
+            jitter_canvases = jitter  # a clip_canvas with its own tile sizes: the composed canvases are jittered
+        elif jitter:
             step_images = self._color_jitter(step_images, jitter)
 
         language = data[self.modality_keys["language"][0]][0]
@@ -1633,6 +1664,35 @@ class LeRobotSingleDataset(Dataset):
             sample["frame_keys"] = keys
             sample["future_valid"] = bool(all(0 <= int(base_index) + o <= length - 1 for o in offsets))
             sample["sample_key"] = f"{self.dataset_name}/{int(trajectory_id)}/{int(base_index)}"
+
+            # or {layout: top_wide, canvas_size: [H, W], top_height: h, fit: crop} (= the world_model's view_layout,
+            # canvas_size, top_height, view_fit; with obs_image_size: native the tiles are cut from the full frames)
+            # datasets.<split>.clip_canvas: "horizontal" | "grid" (= framework.world_model.view_layout). The camera
+            # views of every time offset are tiled into one canvas here, in the dataloader worker, and the sample
+            # holds them instead of "image" (Cosmos3EdgePolicy; its training step otherwise composes them itself):
+            #   clip:         uint8 [T, H, W, 3], one canvas per offset, oldest first
+            #   clip_offsets: its T offsets;  clip_views: the number of views in a canvas
+            layout = self.data_cfg.get("clip_canvas", None)
+            if layout:
+                from starVLA.model.modules.world_model.canvas import CanvasLayout, compose_clip
+
+                if isinstance(layout, str):
+                    width, height = step_images[0].size
+                    canvas_layout = CanvasLayout(layout=layout, view_height=height, view_width=width)
+                else:
+                    canvas_layout = CanvasLayout.from_config(layout)
+                clip, sample["clip_offsets"], sample["clip_views"] = compose_clip(step_images, offsets, canvas_layout)
+                if jitter_canvases:
+                    canvases = self._color_jitter([Image.fromarray(canvas) for canvas in clip], jitter_canvases)
+                    clip = np.stack([np.asarray(canvas) for canvas in canvases])
+                sample["clip"] = clip
+                del sample["image"]
+                if jitter_draw is not None:
+                    sample["color_jitter"] = jitter_draw
+        if jitter_draw is not None and "color_jitter" not in sample:
+            raise ValueError("datasets.*.color_jitter_in_model needs clip_canvas and emit_frame_meta (the model jitters the canvases)")
+        if jitter_canvases and "clip" not in sample:
+            raise ValueError("datasets.*.clip_canvas needs emit_frame_meta: true")
 
         # Per-slot validity for windows that reach outside the episode (QwenGR00T_DualSystem). Off by default.
         #   action_valid [T_a]: base_index + delta lies inside the episode, per action delta (False = padded slot,
@@ -3004,6 +3064,13 @@ class LeRobotMixtureDataset(Dataset):
                 modality_configs[modality].add(json.dumps(configs))
         merged_metadata["modalities"] = {}
         for modality, configs in modality_configs.items():
+            if modality == "video" and len(configs) > 1:
+                # cameras of different resolutions under one tag (obs_image_size: native, the model fits every image
+                # to its tiles): the same keys are enough, the first resolution is kept as the nominal one
+                parsed = [json.loads(c) for c in sorted(configs)]
+                assert all(p.keys() == parsed[0].keys() for p in parsed), f"Different camera keys: {list(configs)}"
+                merged_metadata["modalities"][modality] = parsed[0]
+                continue
             # Check that all modality configs correspond to the same tag matches
             assert (
                 len(configs) == 1

@@ -23,6 +23,7 @@ framework:
     base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
     image_size: [256, 256]    # per camera view [H, W]; one token per 32 x 32 pixels
     view_layout: horizontal
+    compile_vae_encoder: true   # float32 as before; the first training steps wait for torch.compile
     view_point: auto          # 3 views -> concat_view
     prompt_format: json
     fps: 50                   # control rate of the action chunk
@@ -62,6 +63,7 @@ datasets:
     data_root_dir: /mnt/DATA3/yyg/data   # prepare_g1_kimbap.py --sonic-tokens --root-rotation --pose-only --hand-commands --dst .../g1-microwave-kimbap-dual-head-pose-handcmd
     data_mix: g1_kimbap_dual_head_root6d_pose_handcmd_past12x4_future12x4_chunk100
     emit_frame_meta: true   # frame_offsets: the framework splits the 27 images into past / observation / future by them
+    clip_canvas: horizontal   # = world_model.view_layout: the workers tile the views into the canvases (needs emit_frame_meta)
     color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}   # one draw for all 27 images
     lerobot_version: auto   # v2.0 from meta/info.json
     action_mode: abs

@@ -51,8 +51,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from PIL import Image
 
+from starVLA.model.modules.world_model.canvas import CanvasLayout, compose_canvas
 from starVLA.training.trainer_utils import initialize_overwatch
 
 logger = initialize_overwatch(__name__)
@@ -236,7 +236,12 @@ class _Cosmos3Edge_Interface(nn.Module):
     Config (``framework.world_model``):
       base_wm:                local path or HF id of ``nvidia/Cosmos3-Edge``
       image_size:             [H, W] each camera view is resized to (multiples of 32)
-      view_layout:            "horizontal" | "grid" - how multiple views are tiled
+      view_layout:            "horizontal" | "grid" - how multiple views are tiled, each resized to image_size
+                              "top_wide": the first view across the top of a canvas of ``canvas_size`` [H, W]
+                              (multiples of 32), ``top_height`` rows high; the other views side by side below
+                              it. image_size is not used then.
+      view_fit:               "stretch" (default): a view is resized to its tile whatever its aspect ratio |
+                              "crop": centre-cropped to the tile's aspect ratio first (no distortion)
       view_point:             "auto" | one of COSMOS3_VIEWPOINT_TEMPLATES
       prompt_format:          "json" (structured caption the model was trained on) | "plain"
       fps:                    control frequency of the action chunk (Hz); sets the
@@ -261,6 +266,10 @@ class _Cosmos3Edge_Interface(nn.Module):
                               under autocast at about half the memory; not for training.
       vae_encoder_only:       drop the VAE decoder (0.55 B parameters) after loading; the policy
                               only encodes observations
+      compile_vae_encoder:    torch.compile the VAE encoder (float32 as before) at the first encode in training
+                              mode: 1.56 s -> 1.19 s for 64 clips of 9 x 256 x 768 on a B300, latents within
+                              3e-4 (relative). The first steps wait for the compilation; never compiled at
+                              inference. Default False.
       predict_future_video:   joint video + action denoising, as the base model's action "policy" mode:
                               future camera frames (a clip from the dataloader) are VAE-encoded, the
                               future latents are noised with the actions' sigma and denoised next to them
@@ -287,7 +296,10 @@ class _Cosmos3Edge_Interface(nn.Module):
     slice is read from them by its own ``action_decoders[name]`` (Linear hidden -> hidden, SiLU,
     Linear hidden -> width). The other heads' slices of that sample are neither read nor predicted.
     The action rows of ``action_proj_in`` / ``action_proj_out`` are then unused. These layers are
-    new (not in the released model).
+    new (not in the released model). ``action_model.head_layers: linear`` makes each encoder / decoder a single
+    Linear (width -> hidden, hidden -> width) instead of the two-layer MLP.
+    A ``state_dim`` wider than one native token (> 64) gets its own ``state_encoder`` (one Linear state_dim ->
+    hidden) in place of the state row of ``action_proj_in``.
     """
 
     def __init__(self, config: Optional[dict] = None, **kwargs):
@@ -338,6 +350,8 @@ class _Cosmos3Edge_Interface(nn.Module):
 
         self.vae.requires_grad_(False)
         self.vae.eval()
+        self._compile_vae_encoder = bool(wm_cfg.get("compile_vae_encoder", False))
+        self._vae_encoder_compiled = False
         self.register_buffer(
             "_latents_mean", torch.tensor(self.vae.config.latents_mean).view(1, -1, 1, 1, 1), persistent=False
         )
@@ -351,13 +365,18 @@ class _Cosmos3Edge_Interface(nn.Module):
 
         # ---- observation layout ----
         pixel_stride = self.vae_scale_factor_spatial * self.patch_size
-        image_size = list(wm_cfg.get("image_size", [256, 256]))
-        if len(image_size) != 2 or any(int(s) % pixel_stride for s in image_size):
-            raise ValueError(f"world_model.image_size must be [H, W] with multiples of {pixel_stride}, got {image_size}")
-        self.view_height, self.view_width = int(image_size[0]), int(image_size[1])
-        self.view_layout = wm_cfg.get("view_layout", "horizontal")
-        if self.view_layout not in ("horizontal", "grid"):
-            raise ValueError(f"world_model.view_layout must be 'horizontal' or 'grid', got {self.view_layout!r}")
+        self.canvas_layout = CanvasLayout.from_config(wm_cfg, layout_key="view_layout", fit_key="view_fit")
+        self.view_layout = self.canvas_layout.layout
+        self.view_height, self.view_width = self.canvas_layout.view_height, self.canvas_layout.view_width
+        if self.view_layout == "top_wide":
+            canvas = (self.canvas_layout.canvas_height, self.canvas_layout.canvas_width)
+            if any(s % pixel_stride for s in canvas):
+                raise ValueError(f"world_model.canvas_size must be [H, W] with multiples of {pixel_stride}, got {canvas}")
+        elif self.view_height % pixel_stride or self.view_width % pixel_stride:
+            raise ValueError(
+                f"world_model.image_size must be [H, W] with multiples of {pixel_stride}, "
+                f"got {[self.view_height, self.view_width]}"
+            )
 
         # ---- prompt ----
         self.prompt_format = wm_cfg.get("prompt_format", "json")
@@ -415,11 +434,18 @@ class _Cosmos3Edge_Interface(nn.Module):
             if any(not isinstance(width, int) or width <= 0 for width in widths) or sum(widths) != action_dim:
                 raise ValueError(f"action_heads must list positive widths that sum to action_dim={action_dim}, got {head_dims}")
             hidden = int(tcfg.hidden_size)
+            head_layers = str(am_cfg.get("head_layers", "mlp"))
+            if head_layers not in ("mlp", "linear"):
+                raise ValueError(f"action_model.head_layers must be 'mlp' or 'linear', got {head_layers!r}")
 
             def mlp(inputs: int, outputs: int) -> nn.Sequential:
-                layers = nn.Sequential(nn.Linear(inputs, hidden), nn.SiLU(), nn.Linear(hidden, outputs))
-                nn.init.zeros_(layers[0].bias)  # zero biases, as the released projection rows
-                nn.init.zeros_(layers[2].bias)
+                if head_layers == "linear":
+                    layers = nn.Sequential(nn.Linear(inputs, outputs))
+                else:
+                    layers = nn.Sequential(nn.Linear(inputs, hidden), nn.SiLU(), nn.Linear(hidden, outputs))
+                for layer in layers:
+                    if isinstance(layer, nn.Linear):
+                        nn.init.zeros_(layer.bias)  # zero biases, as the released projection rows
                 return layers
 
             self.action_encoders = nn.ModuleDict({name: mlp(width, hidden) for name, width in head_dims.items()})
@@ -427,7 +453,17 @@ class _Cosmos3Edge_Interface(nn.Module):
             bounds = list(accumulate((0, *widths)))
             self.action_head_slices = {name: (bounds[i], bounds[i + 1]) for i, name in enumerate(head_dims)}
             self._scale_action_encoders()
-            logger.info(f"{action_dim}-D actions -> 1 token per step, an encoder and a decoder per head {head_dims}")
+            logger.info(f"{action_dim}-D actions -> 1 token per step, an encoder and a decoder per head {head_dims} "
+                        f"({head_layers})")
+
+        # A state wider than one native token: its own linear encoder (state_dim -> hidden) instead of the state row.
+        self.state_encoder = None
+        state_dim = int(am_cfg.get("state_dim", 0) or 0)
+        if am_cfg.get("use_state", True) and state_dim > self.max_action_dim:
+            self.state_encoder = nn.Linear(state_dim, int(tcfg.hidden_size))
+            nn.init.zeros_(self.state_encoder.bias)
+            self._scale_to_native(self.state_encoder, state_dim)
+            logger.info(f"{state_dim}-D state -> 1 token through a linear state encoder")
 
         # Learned replacement for the state token when state dropout masks it out (and
         # at inference without proprioception). Only created when it can be used.
@@ -440,6 +476,8 @@ class _Cosmos3Edge_Interface(nn.Module):
         train_gen = bool(wm_cfg.get("train_gen_tower", True))
         for name, param in self.transformer.named_parameters():
             param.requires_grad = train_gen if is_gen_tower_param(name) else train_und
+        if self.state_encoder is not None:
+            self.state_encoder.requires_grad_(train_gen)
         if self.action_encoders is not None:
             self.action_encoders.requires_grad_(train_gen)
             self.action_decoders.requires_grad_(train_gen)
@@ -524,7 +562,15 @@ class _Cosmos3Edge_Interface(nn.Module):
         target = float(row.std()) * math.sqrt(self.max_action_dim)
         for encoder in self.action_encoders.values():
             tokens = encoder(torch.randn(4096, encoder[0].in_features))
-            encoder[2].weight.mul_(target / tokens.pow(2).mean().sqrt())
+            encoder[-1].weight.mul_(target / tokens.pow(2).mean().sqrt())
+
+    @torch.no_grad()
+    def _scale_to_native(self, layer: nn.Linear, inputs: int):
+        """As _scale_action_encoders, for one Linear: a unit-variance input gives a native token's rms."""
+        row = self.transformer.action_proj_in.fc.weight[self.action_domain_id].float()
+        target = float(row.std()) * math.sqrt(self.max_action_dim)
+        tokens = layer(torch.randn(4096, inputs))
+        layer.weight.mul_(target / tokens.pow(2).mean().sqrt())
 
     @torch.no_grad()
     def _init_action_rows(self, domain_ids: Sequence[int]):
@@ -602,23 +648,25 @@ class _Cosmos3Edge_Interface(nn.Module):
     # ------------------------------------------------------------------
 
     def _compose_canvas(self, views) -> np.ndarray:
-        """Resize each camera view and tile them into one uint8 canvas [H, W, 3]."""
-        if not isinstance(views, (list, tuple)):
-            views = [views]
-        tiles = []
-        for view in views:
-            if not isinstance(view, Image.Image):
-                view = Image.fromarray(np.asarray(view).astype(np.uint8))
-            view = view.convert("RGB").resize((self.view_width, self.view_height), Image.BILINEAR)
-            tiles.append(np.asarray(view))
-        if self.view_layout == "horizontal" or len(tiles) == 1:
-            return np.concatenate(tiles, axis=1)
-        cols = math.ceil(math.sqrt(len(tiles)))
-        rows = math.ceil(len(tiles) / cols)
-        tiles = tiles + [np.zeros_like(tiles[0])] * (rows * cols - len(tiles))
-        return np.concatenate([np.concatenate(tiles[r * cols : (r + 1) * cols], axis=1) for r in range(rows)], axis=0)
+        """Fit each camera view to its tile and tile them into one uint8 canvas [H, W, 3]."""
+        return compose_canvas(views, self.canvas_layout)
 
     @torch.no_grad()
+    def _encode_video(self, video: torch.Tensor) -> torch.Tensor:
+        """uint8 canvases [B, T, H, W, 3] (T = 1 + a multiple of 4) -> normalised VAE latents
+        [B, C, 1 + (T-1)/4, H/16, W/16], float32."""
+        device = self._latents_mean.device
+        if self._compile_vae_encoder and self.training and not self._vae_encoder_compiled:
+            # the bound forward, not the module: the state dict keeps its keys
+            self.vae.encoder.forward = torch.compile(self.vae.encoder.forward)
+            self._vae_encoder_compiled = True
+            logger.info("VAE encoder: torch.compile at the first call (and again for a new batch size)")
+        video = video.to(device).permute(0, 4, 1, 2, 3).float().div_(127.5).sub_(1.0)  # [B, 3, T, H, W] in [-1, 1]
+        with torch.autocast(device_type=device.type, enabled=False):
+            raw_mu = self.vae.encode(video).latent_dist.mode()
+            latents = (raw_mu - self._latents_mean) * self._latents_inv_std
+        return latents.float()
+
     def _encode_images(self, images) -> torch.Tensor:
         """Encode a batch of multi-view observations to normalised VAE latents.
 
@@ -628,19 +676,12 @@ class _Cosmos3Edge_Interface(nn.Module):
         Returns:
             latents [B, C, 1, H/16, W/16], float32.
         """
-        device = self._latents_mean.device
         canvases = [self._compose_canvas(sample) for sample in images]
         shapes = {c.shape for c in canvases}
         if len(shapes) != 1:
             raise ValueError(f"All samples in a batch must have the same number of views; got canvases {shapes}")
-        video = torch.from_numpy(np.stack(canvases)).to(device)  # [B, H, W, 3] uint8
-        video = video.permute(0, 3, 1, 2).float().div_(127.5).sub_(1.0).unsqueeze(2)  # [B, 3, 1, H, W] in [-1, 1]
-        with torch.autocast(device_type=device.type, enabled=False):
-            raw_mu = self.vae.encode(video).latent_dist.mode()
-            latents = (raw_mu - self._latents_mean) * self._latents_inv_std
-        return latents.float()
+        return self._encode_video(torch.from_numpy(np.stack(canvases)).unsqueeze(1))  # [B, 1, H, W, 3] uint8
 
-    @torch.no_grad()
     def _encode_clips(self, images, future_images=None, past_images=None) -> torch.Tensor:
         """[past frames | current frame | future frames] per sample -> normalised VAE latents [B, C, 1 + (T-1)/4, h, w].
 
@@ -651,7 +692,6 @@ class _Cosmos3Edge_Interface(nn.Module):
                 The past and the future frame counts are each a multiple of the VAE's temporal factor (4), so the
                 current frame closes a latent frame: latents [: 1 + past / 4] hold the past and the observation.
         """
-        device = self._latents_mean.device
         clips = []
         for b, now in enumerate(images):
             past = past_images[b] if past_images is not None else []
@@ -663,14 +703,8 @@ class _Cosmos3Edge_Interface(nn.Module):
             frames = [self._compose_canvas(f) for f in past] + [self._compose_canvas(now)]
             frames += [self._compose_canvas(f) for f in future]
             clips.append(np.stack(frames))  # [T, H, W, 3]
-        video = torch.from_numpy(np.stack(clips)).to(device)  # [B, T, H, W, 3]
-        video = video.permute(0, 4, 1, 2, 3).float().div_(127.5).sub_(1.0)  # [B, 3, T, H, W]
-        with torch.autocast(device_type=device.type, enabled=False):
-            raw_mu = self.vae.encode(video).latent_dist.mode()
-            latents = (raw_mu - self._latents_mean) * self._latents_inv_std
-        return latents.float()
+        return self._encode_video(torch.from_numpy(np.stack(clips)))  # [B, T, H, W, 3] uint8
 
-    @torch.no_grad()
     def decode_latents(self, latents: torch.Tensor) -> torch.Tensor:
         """Normalised latents [B, C, T, h, w] -> RGB uint8 frames [B, 1 + 4 (T-1), H, W, 3] (the tiled views)."""
         if getattr(self.vae, "decoder", None) is None:
@@ -779,7 +813,8 @@ class _Cosmos3Edge_Interface(nn.Module):
     # ------------------------------------------------------------------
 
     def build_inputs(
-        self, images, instructions, num_action_frames: int = 16, future_images=None, past_images=None, **kwargs
+        self, images, instructions, num_action_frames: int = 16, future_images=None, past_images=None,
+        clips=None, num_past_frames: int = 0, num_views: Optional[int] = None, **kwargs
     ):
         """Encode a batch of observations + instructions.
 
@@ -791,15 +826,37 @@ class _Cosmos3Edge_Interface(nn.Module):
 
             future_images / past_images: the frames after / before ``images`` per sample ([B][n][views], oldest
                 first), see :meth:`_encode_clips`.
+            clips: instead of the three image arguments (``images=None``), the canvases the dataloader composed
+                (datasets.vla_data.clip_canvas): uint8 [B, T, H, W, 3] = [past | observation | future] of
+                ``num_views`` tiled views, the first ``num_past_frames`` of them before the observation.
 
         Returns:
             dict for :meth:`forward`: ``input_ids`` [B, Lu], ``und_mask`` [B, Lu],
             ``vision_latents`` [B, C, 1 + past / 4, h, w] (the clean frames: past and observation), and
             ``future_latents`` [B, C, future / 4, h, w] with ``future_images``.
         """
-        assert len(images) == len(instructions)
         future_latents = None
-        if future_images is not None or past_images is not None:
+        if clips is not None:
+            if images is not None or future_images is not None or past_images is not None:
+                raise ValueError("build_inputs takes `clips` or images, not both")
+            expected = self.canvas_layout.size(int(num_views))
+            num_future = clips.shape[1] - 1 - num_past_frames
+            if len(clips) != len(instructions) or tuple(clips.shape[2:]) != (*expected, 3):
+                raise ValueError(
+                    f"clips {tuple(clips.shape)} for {len(instructions)} instructions: {num_views} views of "
+                    f"the world_model canvas (image_size / view_layout / canvas_size) are {expected}"
+                )
+            temporal = self.vae_scale_factor_temporal
+            if num_future < 0 or num_past_frames % temporal or num_future % temporal:
+                raise ValueError(
+                    f"{num_past_frames} past / {num_future} future frames: each needs a multiple of {temporal}"
+                )
+            clip = self._encode_video(clips)
+            num_clean = 1 + num_past_frames // temporal
+            vision_latents = clip[:, :, :num_clean]
+            if num_future:
+                future_latents = clip[:, :, num_clean:]
+        elif future_images is not None or past_images is not None:
             # one VAE pass over [past | current | future] (causal: the latents up to the observation's do not see the future)
             clip = self._encode_clips(images, future_images, past_images)
             num_clean = 1 + (len(past_images[0]) // self.vae_scale_factor_temporal if past_images is not None else 0)
@@ -810,7 +867,9 @@ class _Cosmos3Edge_Interface(nn.Module):
             vision_latents = self._encode_images(images)
         device = vision_latents.device
 
-        num_views = len(images[0]) if isinstance(images[0], (list, tuple)) else 1
+        if clips is None:
+            assert len(images) == len(instructions)
+            num_views = len(images[0]) if isinstance(images[0], (list, tuple)) else 1
         view_point = self.view_point
         if view_point == "auto":
             view_point = "concat_view" if num_views > 1 else "third_person_view"
@@ -1009,10 +1068,13 @@ class _Cosmos3Edge_Interface(nn.Module):
 
         proj_dtype = tr.action_proj_in.fc.weight.dtype
         num_state_tokens = 0
-        if state is not None:
+        if state is not None and self.state_encoder is not None:
+            state_token = self.state_encoder(state.reshape(B, 1, -1).to(self.state_encoder.weight.dtype)).to(proj_dtype)
+        elif state is not None:
             state = self._pad_to_action_dim(state.reshape(B, 1, -1)).to(proj_dtype)
             state_domain = torch.full((B,), self.state_domain_id, device=device, dtype=torch.long)
             state_token = tr.action_proj_in(state, state_domain)
+        if state is not None:
             if state_mask is not None:
                 if self.state_mask_embed is None:
                     raise ValueError("`state_mask` needs framework.action_model.state_dropout_prob > 0.")

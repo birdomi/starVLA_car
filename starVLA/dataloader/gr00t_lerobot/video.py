@@ -203,6 +203,16 @@ def get_frames_by_timestamps(
     elif video_backend == "torchcodec_cuda":
         decoder = _get_cuda_decoder(video_path)
         frames = decoder.get_frames_played_at(seconds=list(timestamps)).data  # NCHW on GPU
+        # datasets.<split>.video_backend_kwargs: {resize_hw: [H, W]}: resize on the GPU, before the copy to the
+        # host (bicubic, antialiased: within 5 / 255 of PIL's bicubic, 0.1 on average), instead of PIL in the worker
+        resize_hw = (video_backend_kwargs or {}).get("resize_hw", None)
+        if resize_hw and tuple(frames.shape[-2:]) != (int(resize_hw[0]), int(resize_hw[1])):
+            import torch
+            import torch.nn.functional as F
+
+            frames = F.interpolate(
+                frames.float(), size=(int(resize_hw[0]), int(resize_hw[1])), mode="bicubic", antialias=True
+            ).round_().clamp_(0, 255).to(torch.uint8)
         return frames.permute(0, 2, 3, 1).cpu().numpy()
     elif video_backend == "opencv":
         # Open the video file
