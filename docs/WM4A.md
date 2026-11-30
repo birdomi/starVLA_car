@@ -54,7 +54,9 @@ Each backbone can be paired with three action head types:
 | **GR00T** | Flow-matching diffusion (single-layer) | Last layer only | Medium | `CosmoPredict2GR00T`, `WanGR00T` |
 | **PI** | Layer-wise cross-attention DiT | All transformer layers | Slowest | `CosmoPredict2PI`, `WanPI` |
 
-This gives **7 framework combinations** (including a generic `WM4A_OFT`).
+This gives **6 framework combinations**. Cosmos3-Edge is used differently, without an action head
+([Cosmos3EdgePolicy](#native-action-denoising-cosmos3edgepolicy)), and `VideoDiT` predicts future frames only
+([VideoDiT](#future-frames-only-videodit)).
 
 ## Quick Start: Inspect the Data Flow
 
@@ -122,16 +124,31 @@ automatically based on its registered name.
 
 ### Native Action Denoising: Cosmos3EdgePolicy
 
-`Cosmos3EdgePolicy` has no action head. Cosmos3-Edge already carries per-embodiment
+`Cosmos3EdgePolicy` has no action head network. Cosmos3-Edge already carries per-embodiment
 action projections, so the action chunk is a set of tokens inside the generation
 tower and is denoised with flow matching by the backbone itself:
 
 ```
-[ text prompt | observation latent frame (clean) | state (clean) | action chunk (noisy) ]
-  und tower     ----------------------- gen tower -----------------------------------
+[ text prompt | past + observation latents (clean) | future latents (noisy) | state (clean) | action chunk (noisy) ]
+  und tower     ------------------------------------- gen tower ----------------------------------------------
 ```
 
-- Camera views are tiled into one canvas and encoded by the Wan2.2 VAE (one token per 32x32 pixels).
+(the past and future latents only with `past_frames` / `predict_future_video`, below). The full structure, token
+by token, is in [`starVLA/model/modules/world_model/README.md`](../starVLA/model/modules/world_model/README.md).
+
+- Camera views are tiled into one canvas (`view_layout` `horizontal` | `grid` | `top_wide`, `view_fit` `stretch` |
+  `crop`) and encoded by the Wan2.2 VAE (one token per 32x32 pixels per latent frame).
+- State: one clean token, through the state row of `action_proj_in` (zero-padded to 64-D), or through its own
+  linear `state_encoder` when the state is wider than 64-D.
+- Actions, three encodings:
+  - default: the backbone's own rows, `action_proj_in` (64 → 2048) / `action_proj_out` (2048 → 64), the action
+    zero-padded to 64-D; wider actions are split into ≤64-D groups, one token per group and control step.
+    `action_domain_id` picks the row (30 = unused by the release; a name such as `droid_lerobot` starts from that
+    embodiment's row).
+  - `action_model.action_heads: {name: width}`: one token per control step of any width, a two-layer MLP
+    encoder / decoder per head; with several heads each sample trains one head at random and
+    `predict_action(action_head=name)` samples one.
+  - `action_heads` + `action_model.head_layers: linear`: the same with one Linear each way.
 - The generation tower is fine-tuned; the text tower and the VAE stay frozen. Checkpoints hold
   the trained weights only and re-read the rest from `framework.world_model.base_wm`.
 - Every denoising step is a full backbone pass (`framework.action_model.num_inference_timesteps`).
@@ -142,6 +159,8 @@ tower and is denoised with flow matching by the backbone itself:
 - `framework.world_model.past_frames: N` adds history: the N frames before the observation (a multiple of 4, at
   `video_fps`) are encoded with it as one clip and stay clean conditioning frames. At inference the examples
   carry those frames too, camera-major with `frame_offsets` (e.g. `[-48, -36, -24, -12, 0]` per camera).
+- `framework.action_model.action_loss_until_step: K` (with `predict_future_video`) trains actions and video together
+  for the first K steps and the future video only afterwards (action loss weight 0).
 - Needs a `Cosmos3OmniTransformer` that can build the Edge variant: diffusers >= 0.40, or the
   vendored copy in `modules/world_model/_vendor/` on older installs (picked automatically).
 
@@ -153,7 +172,20 @@ PYTHONPATH=. python tests/test_cosmos3_edge.py   # batched forward vs the diffus
 
 Example configs: `examples/realRobots/G1_microwave_kimbap/train_files/starvla_cosmos3edge_policy_g1_kimbap_3cam_joint.yaml`
 (actions only), `starvla_cosmos3edge_policy_video_g1_kimbap_3cam_joint.yaml` (actions + future video) and
-`starvla_cosmos3edge_policy_video_past4_g1_kimbap_3cam_joint.yaml` (history + actions + future video).
+`starvla_cosmos3edge_policy_video_past4_g1_kimbap_3cam_joint.yaml` (history + actions + future video);
+`examples/simBenchmarks/HumanoidArena/train_files/starvla_cosmos3edge_policy_video_past4_chunk100_humanoidarena_8tasks_sonic.yaml`
+(MLP head) and `..._sonic_linear.yaml` (native row); `examples/simBenchmarks/RMBench/train_files/starvla_cosmos3edge_policy_video_past4_chunk16_rmbench9_act10k_video40k.yaml`
+(actions + video for 10k steps, then video only); `examples/realRobots/UnitreeG1_WholeBody/train_files/starvla_cosmos3edge_policy_smplx30_scaled_ego_past4_future4_chunk50.yaml`
+(SMPL-X whole body: linear heads and a linear state encoder for the 150-D action / state).
+
+### Future Frames Only: VideoDiT
+
+`VideoDiT` predicts future camera frames from the frames up to now and the instruction, without actions: the
+Wan2.2 VAE (frozen) encodes the clip, a UMT5 encoder (frozen, cached per instruction) encodes the instruction, and a
+DiT trained from scratch (self-attention over the video tokens, cross-attention to the text, the noise level per
+token through adaLN: 0 for the conditioning latents, σ for the future ones) denoises the future latents with flow
+matching. Checkpoints hold the DiT only. Example:
+`examples/simBenchmarks/HumanoidArena/train_files/starvla_videodit_umt5_past12x4_future12x4_humanoidarena_8tasks_sonic.yaml`.
 
 ## Code Structure
 
@@ -167,12 +199,14 @@ starVLA/model/
 │       ├── WanGR00T.py             # Wan + flow-matching head
 │       ├── WanOFT.py               # Wan + MLP head
 │       ├── WanPI.py                # Wan + layer-wise cross-DiT head
-│       ├── Cosmos3EdgePolicy.py    # Cosmos3-Edge, actions denoised inside the backbone (no head)
-│       └── WM4A_OFT.py            # Generic WM backend + MLP head
+│       ├── Cosmos3EdgePolicy.py    # Cosmos3-Edge, actions (and future video) denoised inside the backbone
+│       └── VideoDiT.py             # future frames only: frozen VAE + UMT5, DiT trained from scratch
 └── modules/
     ├── world_model/
     │   ├── CosmoPredict2.py        # Cosmos backbone wrapper (VAE + T5 + DiT)
-    │   └── Cosmos3Edge.py          # Cosmos3-Edge wrapper (Wan2.2 VAE + und/gen transformer, batched forward)
+    │   ├── Wan2.py                 # Wan2.2 backbone wrapper (VAE + UMT5 + DiT)
+    │   ├── Cosmos3Edge.py          # Cosmos3-Edge wrapper (Wan2.2 VAE + und/gen transformer, batched forward)
+    │   └── canvas.py               # camera views -> one canvas, frames -> one clip
     └── action_model/
         ├── MLP_ActionHeader.py             # OFT action head
         ├── flow_matching_head/             # GR00T action head (single-layer FM)
