@@ -33,6 +33,9 @@ Key differences from the other WM4A frameworks (e.g. CosmoPredict2GR00T):
     and ``predict_action(..., return_future_video=True)`` also returns the generated frames.
   - With ``framework.world_model.past_frames`` the frames before the observation are encoded with it as one clip
     and condition the model as further clean latent frames (history).
+  - With ``framework.action_model.action_loss_until_step`` (and predict_future_video) the action loss counts only
+    in the first that many trainer steps; afterwards the action chunk stays in the sequence (noised as before) but
+    its loss weight is 0, so the model trains on the future video only, as for samples without actions.
   - With ``framework.action_model.action_heads`` ({name: width}) the action vector is several alternative outputs
     (e.g. joint targets | native controller tokens). Each head has its own encoder / decoder around the shared
     backbone, a training sample denoises one head picked at random, and ``predict_action(action_head=name)``
@@ -123,6 +126,8 @@ class Cosmos3EdgePolicyDefaultConfig:
             # sigma ~ shift(logit-normal): shift > 1 puts more weight on high noise.
             "noise_shift": 3.0,
             "num_inference_timesteps": 8,
+            # trainer steps during which the action loss counts (None: always); after them video loss only
+            "action_loss_until_step": None,
         }
     )
 
@@ -187,6 +192,15 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
             )
         self.past_frames = int(self.backbone.past_frames)
         self._eval_examples = None
+        until = am_cfg.get("action_loss_until_step", None)
+        self.action_loss_until_step = None if until is None else int(until)
+        if self.action_loss_until_step is not None and not self.predict_future_video:
+            raise ValueError("framework.action_model.action_loss_until_step needs framework.world_model.predict_future_video")
+        self._trainer_step = 0
+
+    def set_training_step(self, step: int) -> None:
+        """Called by the trainer before every training step (completed optimizer steps, resume-safe)."""
+        self._trainer_step = int(step)
 
     def _split_frames(self, examples: List[dict]) -> Tuple[Optional[list], list, Optional[list]]:
         """Images of the examples -> (past frames [B][p][V] or None, current views [B][V], future frames [B][n][V]
@@ -358,7 +372,11 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         if video_target is not None:
             video_loss = F.mse_loss(wm_outputs.video_velocity.float(), self.backbone._patchify(video_target)[0])
             metrics["video_loss"] = float(video_loss.detach())
-            metrics["loss"] = action_loss + self.video_loss_weight * video_loss
+            action_weight = 1.0
+            if self.action_loss_until_step is not None and self._trainer_step >= self.action_loss_until_step:
+                action_weight = 0.0  # video only; the zero-weighted term keeps every parameter in the graph (DDP)
+            metrics["action_loss_weight"] = action_weight
+            metrics["loss"] = action_weight * action_loss + self.video_loss_weight * video_loss
         return metrics
 
     @torch.inference_mode()

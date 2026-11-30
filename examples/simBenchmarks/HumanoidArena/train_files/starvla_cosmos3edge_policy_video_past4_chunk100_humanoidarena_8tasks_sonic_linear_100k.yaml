@@ -1,0 +1,103 @@
+# Cosmos3EdgePolicy on all 8 HumanoidArena tasks at once (SONIC backend, the release's merged set: 760 of its 800
+# episodes, 644,310 frames; 5 episodes of each task held out). One model, the task is told by the instruction only.
+# The policy is the single-task one (starvla_cosmos3edge_policy_video_past4_chunk100_humanoidarena_open_door_sonic.yaml):
+#   observation: front camera, 4 past frames (t-48 .. t-12) + the current one, 64-D state as one token, instruction
+#   output: one action token per control step, 100 steps (2.0 s at 50 Hz) of the benchmark's 40-D reference pose
+#           (root xy step 2, root height 1, root rotation 6-D, joint positions 29, hands 2), zero-padded to 64-D and
+#           projected by the backbone's own linear rows (row 30: 64 -> 2048 in, 2048 -> 64 out, re-initialised), no
+#           MLP; 4 future frames are denoised with it
+# Starts from the released Cosmos3-Edge weights. Closed-loop evaluation: eval_files/run_eval.sh per task.
+run_id: starvla_cosmos3edge_policy_video_past4_chunk100_humanoidarena_8tasks_sonic_linear_100k_b64
+run_root_dir: /mnt/DATA3/yyg/checkpoints   # /mnt/DATA2 is 95% full
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_humanoidarena
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: Cosmos3EdgePolicy
+  world_model:
+    base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
+    image_size: [256, 320]    # [H, W]: the 480 x 640 camera at its 4:3 ratio; one token per 32 x 32 pixels = 80 per latent frame
+    view_layout: horizontal
+    view_point: ego_view      # head camera
+    prompt_format: json
+    fps: 50                   # control rate of the action chunk
+    train_und_tower: false
+    train_gen_tower: true
+    gradient_checkpointing: false
+    action_domain_id: 30    # the 40-D action (padded to 64) enters and leaves through this projection row
+    state_domain_id: 31     # the 64-D state enters through this projection row
+    action_head_init: fresh   # rows 30 / 31 are unused by the release: re-initialise them
+    predict_future_video: true
+    past_frames: 4            # t-48, -36, -24, -12
+    future_frames: 4          # t+12, +24, +36, +48
+    video_fps: 4.166667       # = fps / 12
+    video_loss_weight: 1.0
+    eval_samples: 4
+  action_model:
+    action_dim: 40
+    state_dim: 64
+    action_horizon: 100     # 2.0 s at 50 Hz
+    use_state: true
+    repeated_diffusion_steps: 1
+    noise_shift: 3.0
+    num_inference_timesteps: 4
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data   # prepare_humanoidarena.py --dst .../humanoidarena-8tasks-sonic
+    data_mix: humanoidarena_8tasks_sonic
+    emit_frame_meta: true   # frame_offsets: the framework splits the 9 images into past / observation / future
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}   # one draw for all 9 images
+    lerobot_version: auto   # v3.0 from meta/info.json
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 16   # 16 x 4 GPUs = global 64
+    load_all_data_for_training: true
+    obs_image_size: [320, 256]   # (W, H) = world_model.image_size
+    delete_pause_frame: false
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 8
+    prefetch_factor: 4
+    cache_parquet_tables: true       # v3.0: all episodes share one parquet file
+    in_order: false
+  val_data:   # fixed validation examples for trainer_eval_hook (main process, CPU decoding, training statistics)
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data
+    data_mix: humanoidarena_8tasks_sonic_val   # 5 held-out episodes of each task
+    emit_frame_meta: true
+    lerobot_version: auto
+    action_mode: abs
+    obs_image_size: [320, 256]
+    video_backend: torchcodec
+    cache_parquet_tables: true
+
+trainer:
+  max_train_steps: 100000   # 6.4M samples = 10 passes over the 644,310 training frames
+  num_warmup_steps: 1000
+  save_interval: 10000
+  eval_interval: 1000
+  learning_rate:
+    base: 5.0e-05
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0
