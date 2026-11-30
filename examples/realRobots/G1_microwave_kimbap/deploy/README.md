@@ -84,3 +84,13 @@ PYTHONPATH=. python "$D/deploy/run_sonic_bridge.py" \
 - `write_auxiliary(left_hand, right_hand, pantilt)` sends those same device-level shapes and units to the installed Revo2 and pan/tilt drivers. The factory owns initialization and shutdown of those drivers.
 
 Serve a history checkpoint with the default four past frames. Set `--past-frames 0` for a current-frame checkpoint. Keep camera and robot feedback reads fast enough for the 50 Hz loop. The bridge discards action frames that expired while Cosmos was computing.
+
+## Deploy bundle
+
+`make_bundle.sh <run_dir> <step> <out_dir>` assembles a self-contained folder for one checkpoint: the checkpoint with its config and normalization statistics, the Cosmos3-Edge base weights, this source tree, val episodes, and (with `SONIC_MODELS=<dir>`) the recorded SONIC models. The bundle's `README.md` (from `BUNDLE_README.md`) describes its interface; `serve_policy.sh` starts the server on the bundled weights and `verify_bundle.py` compares served chunks with the recorded ones of the bundled episodes.
+
+```bash
+SONIC_MODELS="$SONIC_RECORDED" PY=python bash "$D/deploy/make_bundle.sh" "$RUN_DIR" 15000 deploy_bundle_g1_kimbap_15k
+```
+
+A policy with separate heads (`framework.action_model.action_heads`) lists them in the server metadata; the bridge then asks for the `--action-head` alone, so the server samples one head per request.

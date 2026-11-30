@@ -28,7 +28,7 @@ def read_recording(checkpoint, dataset, episode_index, tick):
     chunk_index = episode_index // info.get("chunks_size", 1000)
     episode = f"episode_{episode_index:06d}"
     chunk = f"chunk-{chunk_index:03d}"
-    table = pq.read_table(dataset / "data" / chunk / f"{episode}.parquet", columns=["observation.state", "task_index"])
+    table = pq.read_table(dataset / "data" / chunk / f"{episode}.parquet", columns=["observation.state", "task_index", "frame_index"])
     if not 0 <= tick < len(table):
         raise ValueError(f"tick must be in [0, {len(table) - 1}]")
     tasks = {item["task_index"]: item["task"] for item in (
@@ -45,10 +45,12 @@ def read_recording(checkpoint, dataset, episode_index, tick):
         for frame in frames:
             views = {}
             for name, capture in captures.items():
-                capture.set(cv2.CAP_PROP_POS_FRAMES, frame)
+                # the row's frame in the source video: pose-only copies leave rows out
+                video_frame = table["frame_index"][frame].as_py()
+                capture.set(cv2.CAP_PROP_POS_FRAMES, video_frame)
                 ok, bgr = capture.read()
                 if not ok:
-                    raise RuntimeError(f"could not read {name} frame {frame}")
+                    raise RuntimeError(f"could not read {name} frame {video_frame}")
                 views[name] = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
             state = np.asarray(table["observation.state"][frame].as_py(), dtype=np.float32)
             groups = [

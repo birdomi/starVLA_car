@@ -129,8 +129,18 @@ class Qwenvl_OFT(baseframework):
         self.chunk_len = self.action_horizon
         # self.hidden_dim = config.framework.action_model.action_hidden_dim
 
-        self.action_token = "🔍"  # TODO also can add spacail token to Qwen, but too complex
-        self.action_token_id = self.qwen_vl_interface.processor.tokenizer("🔍", add_special_tokens=False)["input_ids"][0]
+        # Placeholder repeated chunk_len times in the prompt (framework.action_model.action_token). The default emoji
+        # is one token for Qwen2.5 / Qwen3 but three byte tokens for Qwen3.5 (the first one is then read out); an
+        # unused special token of the tokenizer, e.g. "<|quad_start|>", gives one token per action step there.
+        self.action_token = str(self.config.framework.action_model.get("action_token", "🔍"))
+        action_token_ids = self.qwen_vl_interface.processor.tokenizer(self.action_token, add_special_tokens=False)["input_ids"]
+        self.action_token_id = action_token_ids[0]
+        if len(action_token_ids) != 1:
+            logger.warning(f"action placeholder {self.action_token!r} is {len(action_token_ids)} tokens for this tokenizer")
+        # Opt-in gradient checkpointing of the VLM (framework.qwenvl.gradient_checkpointing): the prompt holds the
+        # state text and chunk_len placeholders, so long chunks need it to fit the activations.
+        if self.config.framework.qwenvl.get("gradient_checkpointing", False):
+            self.qwen_vl_interface.model.gradient_checkpointing_enable()
 
         # L1 loss
         self.l1_loss = nn.L1Loss()

@@ -162,6 +162,8 @@ class PolicyServerWrapper:
             "default_unnorm_key": self._default_unnorm_key,
             "training_data_mix": self._model_cfg.get("datasets", {}).get("vla_data", {}).get("data_mix"),
             "training_obs_image_size": _training_obs_image_size(self._model_cfg),
+            # Cosmos3EdgePolicy heads a request can sample alone: predict_action(..., action_head=<name>)
+            "action_heads": list(self._model_cfg["framework"]["action_model"].get("action_heads") or {}) or None,
             "eval_image_contract": (
                 "Eval clients must explicitly choose image count and order. "
                 "The server does not infer or reorder camera views from training config."

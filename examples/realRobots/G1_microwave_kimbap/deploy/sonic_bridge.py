@@ -224,9 +224,15 @@ class SonicTokenChunk:
         return np.clip(aux[:6], 0.0, 1.0), np.clip(aux[6:12], 0.0, 1.0), aux[12:].copy()
 
 
-def request_reference(client, example, capture_tick, reference_body_quat, native_tokens=False, dual_head=False):
-    """Use the StarVLA websocket client and its server-side normalization."""
-    response = client.predict_action({"examples": [example]})
+def request_reference(client, example, capture_tick, reference_body_quat, native_tokens=False, dual_head=False, action_head=None):
+    """Use the StarVLA websocket client and its server-side normalization.
+
+    ``action_head`` names the one head a server with separate heads samples; the other head's slice comes back NaN.
+    """
+    request = {"examples": [example]}
+    if action_head is not None:
+        request["action_head"] = action_head
+    response = client.predict_action(request)
     if not response.get("ok", True):
         raise RuntimeError(f"policy inference failed: {response.get('error')}")
     data = response.get("data", response)
