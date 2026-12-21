@@ -2,9 +2,9 @@
 # HumanoidDojo Main training (starVLA/training/train_starvla.py) on KISTI Hangang (GH200, 4 GPUs per node).
 # Submit from the repo root (/scratch/x3935a04/starVLA_dojo):
 #   main run (2 nodes, 24 h):
-#     sbatch examples/simBenchmarks/HumanoidDojo/train_files/hangang/train_dojo.sbatch <yaml> [--key value ...]
+#     (sbatch) examples/simBenchmarks/HumanoidDojo/train_files/hangang/train_dojo.sbatch <yaml> [--key value ...]
 #   first time: data preparation + a 20-step smoke test on one node:
-#     sbatch --nodes=1 -t 01:30:00 --export=ALL,PREP=1,SMOKE=1 \
+#     (sbatch) --nodes=1 -t 01:30:00 --export=ALL,PREP=1,SMOKE=1 \
 #       examples/simBenchmarks/HumanoidDojo/train_files/hangang/train_dojo.sbatch <yaml>
 # PREP=1: download the dataset's 50 Hz Main episodes (HumanoidLab/HumanoidDojo at the v1.0 revision, 4240 files,
 # 8.4 GB) to /appsdata/x3935a04/datasets/humanoiddojo unless there, then write the train / val copies
@@ -43,10 +43,12 @@ if ! timeout 15 dd if=/appsdata/x3935a04/models/Cosmos3-Edge/model.safetensors.i
   echo "SLOW_NODE $(hostname): /appsdata read test failed, abort"; exit 3
 fi
 
+# ~/.local holds a huggingface_hub 2.8 / hf_xet of another architecture that shadows the env's packages: leave it out
+export PYTHONNOUSERSITE=1
 export HF_HOME=/appsdata/x3935a04/hf TOKENIZERS_PARALLELISM=false PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 if [ "${PREP:-0}" = 1 ]; then
   if [ ! -f ${DS}/humanoiddojo/DOWNLOAD_DONE ]; then
-    ${PY} - <<'EOF'
+    HF_HUB_DISABLE_XET=1 ${PY} - <<'EOF'
 from huggingface_hub import snapshot_download
 snapshot_download("HumanoidLab/HumanoidDojo", repo_type="dataset", revision="40ac5eceae431d9e6c55fd044b380a146c682b39",
                   allow_patterns=["Humanoid-Main /*/*/50hz/*", "Humanoid-Main /*/*/50hz/**"],
