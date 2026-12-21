@@ -36,6 +36,11 @@ Key differences from the other WM4A frameworks (e.g. CosmoPredict2GR00T):
   - With ``framework.action_model.action_loss_until_step`` (and predict_future_video) the action loss counts only
     in the first that many trainer steps; afterwards the action chunk stays in the sequence (noised as before) but
     its loss weight is 0, so the model trains on the future video only, as for samples without actions.
+  - With ``framework.action_model.side_channel`` ({width, action_dim, state_dim, loss_weight, head_loss_weight}) the
+    generation tower is widened by ``width`` channels (modules/world_model/cosmos3_side.py): one token per step holds
+    the one ``action_heads`` head (e.g. SMPL-X, from ``world_model.init_checkpoint``, frozen) and the last
+    ``action_dim`` dims of the action (e.g. the robot command) in the new channels; only the new blocks train, with
+    the head's and the side action's losses.
   - With ``framework.action_model.action_heads`` ({name: width}) the action vector is several alternative outputs
     (e.g. joint targets | native controller tokens). Each head has its own encoder / decoder around the shared
     backbone, a training sample denoises one head picked at random, and ``predict_action(action_head=name)``
@@ -128,6 +133,9 @@ class Cosmos3EdgePolicyDefaultConfig:
             # sigma ~ shift(logit-normal): shift > 1 puts more weight on high noise.
             "noise_shift": 3.0,
             "num_inference_timesteps": 8,
+            # Sampling grid sigma -> shift*sigma / (1 + (shift-1)*sigma) at inference (the Cosmos3 pipeline's `shift`);
+            # 1.0 = the plain linear grid of the earlier runs.
+            "inference_shift": 1.0,
             # trainer steps during which the action loss counts (None: always); after them video loss only
             "action_loss_until_step": None,
         }
@@ -150,6 +158,19 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         self.config = merge_framework_config(Cosmos3EdgePolicyDefaultConfig, config)
 
         self.backbone = get_world_model(config=self.config)
+        # world_model.init_checkpoint: a trained checkpoint of this framework whose weights the model starts from (and,
+        # when frozen, keeps: the slim checkpoints of this run leave them out and re-read them from here);
+        # world_model.init_checkpoint_exclude: key prefixes not taken from it (e.g. heads this model replaces)
+        init_checkpoint = self.config.framework.world_model.get("init_checkpoint", None)
+        if init_checkpoint:
+            state = torch.load(init_checkpoint, map_location="cpu", mmap=True)
+            exclude = tuple(self.config.framework.world_model.get("init_checkpoint_exclude", None) or ())
+            if exclude:
+                state = {key: value for key, value in state.items() if not key.startswith(exclude)}
+            result = torch.nn.Module.load_state_dict(self, state, strict=False)
+            if result.unexpected_keys:
+                raise RuntimeError(f"init_checkpoint {init_checkpoint} has weights this model lacks: {result.unexpected_keys[:5]}")
+            logger.info(f"{len(state)} tensors from init_checkpoint {init_checkpoint}")
 
         am_cfg = self.config.framework.action_model
         # `action_horizon` is the single source of truth for chunk length.
@@ -159,6 +180,13 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         self.repeated_diffusion_steps = int(am_cfg.get("repeated_diffusion_steps", 1))
         self.noise_shift = float(am_cfg.get("noise_shift", 3.0))
         self.num_inference_timesteps = int(am_cfg.get("num_inference_timesteps", 8))
+        self.inference_shift = float(am_cfg.get("inference_shift", 1.0))
+        # world_model.action_query_layers: the weight of the queries' L1 loss, and which chunk predict_action returns
+        # ("direct": the queries' at the last denoising step; "flow": the denoised one). Both are in its result.
+        self.direct_loss_weight = float(am_cfg.get("direct_loss_weight", 1.0))
+        self.action_output = str(am_cfg.get("action_output", "direct"))
+        if self.action_output not in ("direct", "flow"):
+            raise ValueError(f"action_model.action_output must be 'direct' or 'flow', got {self.action_output!r}")
 
         if self.action_dim <= 0:
             raise ValueError("framework.action_model.action_dim must be positive")
@@ -175,7 +203,15 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
             raise ValueError("action_loss_heads must cover the action vector and have at least one positive weight")
         # framework.action_model.action_heads: a sample carries one head (see forward); the loss heads are those heads.
         self.action_heads = list(self.backbone.action_head_slices)
-        if self.action_heads:
+        self.side_channel = self.backbone.side is not None
+        if self.side_channel:  # one token per step: [the head's slice | the side slice], every sample both
+            side_cfg = am_cfg.side_channel
+            (name, (start, end)), = self.backbone.action_head_slices.items()
+            self.action_loss_heads = [
+                (name, start, end, float(side_cfg.get("head_loss_weight", 1.0))),
+                (str(side_cfg.get("name", "side")), end, self.action_dim, float(side_cfg.get("loss_weight", 1.0))),
+            ]
+        elif self.action_heads:
             slices = [(name, *self.backbone.action_head_slices[name]) for name in self.action_heads]
             if not self.action_loss_heads:
                 self.action_loss_heads = [(*head, 1.0) for head in slices]
@@ -386,12 +422,19 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
             )
         actions_target = actions[:, -self.action_horizon :, :]
         state = self._stack_state(examples, device)
+        # datasets.<split>.sample_weights: each sample's action loss is weighted by its "loss_weight" (data quality);
+        # the losses below are then weighted means over the batch (the video loss stays unweighted)
+        loss_weight = None
+        if "loss_weight" in examples[0]:
+            loss_weight = torch.tensor([float(example["loss_weight"]) for example in examples], dtype=torch.float32,
+                                       device=device)
 
         repeats = self.repeated_diffusion_steps
         if repeats > 1:
             wm_inputs = {key: value.repeat(repeats, *([1] * (value.dim() - 1))) for key, value in wm_inputs.items()}
             actions_target = actions_target.repeat(repeats, 1, 1)
             state = state.repeat(repeats, 1) if state is not None else None
+            loss_weight = loss_weight.repeat(repeats) if loss_weight is not None else None
             if future_latents is not None:
                 future_latents = future_latents.repeat(repeats, 1, 1, 1, 1)
 
@@ -412,7 +455,7 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
 
         # action_heads: one head per sample, at random, every head equally often in the batch
         action_head = None
-        if self.action_heads:
+        if self.action_heads and not self.side_channel:
             action_head = torch.randperm(actions_target.shape[0], device=device) % len(self.action_heads)
 
         # Step 3: Joint und/gen forward; the backbone predicts the action (and video) velocity
@@ -424,24 +467,43 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
 
         velocity = wm_outputs.action_velocity.float()
         metrics = {}
+
+        def batch_mean(per_sample, own=None):
+            # mean over the samples a loss term covers (own: the samples of one action head), weighted by loss_weight
+            weight = torch.ones_like(per_sample) if own is None else own
+            if loss_weight is None:
+                return (per_sample * weight).sum() / weight.sum().clamp(min=1.0)
+            weight = weight * loss_weight
+            return (per_sample * weight).sum() / weight.sum().clamp(min=1e-6)
+
+        if loss_weight is not None:
+            metrics["mean_loss_weight"] = float(loss_weight.mean())
         if action_head is not None:  # a sample counts for its own head only
             error = (velocity - velocity_target).pow(2)
             head_losses = []
             for index, (_, start, end, _) in enumerate(self.action_loss_heads):
                 own = (action_head == index).float()
-                head_losses.append((error[..., start:end].mean(dim=(1, 2)) * own).sum() / own.sum().clamp(min=1.0))
+                head_losses.append(batch_mean(error[..., start:end].mean(dim=(1, 2)), own))
         elif self.action_loss_heads:
-            head_losses = [
-                F.mse_loss(velocity[..., start:end], velocity_target[..., start:end])
-                for _, start, end, _ in self.action_loss_heads
-            ]
+            error = (velocity - velocity_target).pow(2)
+            head_losses = [batch_mean(error[..., start:end].mean(dim=(1, 2))) for _, start, end, _ in self.action_loss_heads]
         if self.action_loss_heads:
             action_loss = sum(head[3] * loss for head, loss in zip(self.action_loss_heads, head_losses))
-            metrics = {f"{head[0]}_action_loss": float(loss.detach()) for head, loss in zip(self.action_loss_heads, head_losses)}
+            metrics.update({f"{head[0]}_action_loss": float(loss.detach()) for head, loss in zip(self.action_loss_heads, head_losses)})
         else:
-            action_loss = F.mse_loss(velocity, velocity_target)
+            action_loss = batch_mean((velocity - velocity_target).pow(2).mean(dim=(1, 2)))
         metrics["action_loss"] = action_loss
         metrics["timing/encode"] = encode_seconds
+        if wm_outputs.action_direct is not None:  # world_model.action_query_layers: the clean chunk, L1
+            error = (wm_outputs.action_direct.float() - actions_target).abs()
+            direct_loss = 0.0
+            for index, (name, start, end, weight) in enumerate(self.action_loss_heads):
+                own = (action_head == index).float()
+                head_loss = batch_mean(error[..., start:end].mean(dim=(1, 2)), own)
+                metrics[f"{name}_direct_loss"] = float(head_loss.detach())
+                direct_loss = direct_loss + weight * head_loss
+            action_loss = action_loss + self.direct_loss_weight * direct_loss  # flow + direct, as one action term
+            metrics["loss"] = action_loss
         if video_target is not None:
             video_loss = F.mse_loss(wm_outputs.video_velocity.float(), self.backbone._patchify(video_target)[0])
             metrics["video_loss"] = float(video_loss.detach())
@@ -487,7 +549,7 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
 
         batch_size = len(examples)
         action_head, head_names = None, []
-        if self.action_heads:
+        if self.action_heads and not self.side_channel:
             head_names = [kwargs["action_head"]] if kwargs.get("action_head") else self.action_heads
             if any(name not in self.action_heads for name in head_names):
                 raise ValueError(f"action_head must be one of {self.action_heads}, got {kwargs['action_head']!r}")
@@ -502,6 +564,17 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         num_steps = int(kwargs.get("num_inference_timesteps") or self.num_inference_timesteps)
         # Same grid as the Cosmos3 pipeline's native flow schedule: 1 - 1/1000 → 0.
         sigmas = torch.linspace(1.0 - 1.0 / 1000.0, 0.0, num_steps + 1, device=device)
+        shift = self.inference_shift
+        sigmas = shift * sigmas / (1.0 + (shift - 1.0) * sigmas)  # identity at shift 1
+        if kwargs.get("sigmas") is not None:  # an explicit noise schedule: [first, ..., 0]
+            sigmas = torch.as_tensor(kwargs["sigmas"], dtype=torch.float32, device=device)
+            num_steps = len(sigmas) - 1
+        # action_feedback: each step moves the noisy chunk towards the queries' direct chunk instead of along the
+        # flow velocity (the direct chunk as the clean estimate), so the next pass refines the queries' own output
+        action_feedback = bool(kwargs.get("action_feedback", False))
+        # direct_after_flow: denoise the chunk (and the future latents) with the flow over all the steps, then one more
+        # pass at the schedule's last noise level (0) whose query chunk is the result
+        direct_after_flow = bool(kwargs.get("direct_after_flow", False))
 
         actions = torch.randn(batch_size, self.action_horizon, self.action_dim, device=device)
         future, grid = None, None
@@ -521,10 +594,28 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
                     noisy_future_latents=future,
                     action_head=action_head,
                 )
-            actions = actions + (sigmas[i + 1] - sigmas[i]) * wm_outputs.action_velocity.float()
+            velocity = wm_outputs.action_velocity.float()
+            direct = wm_outputs.action_direct  # the queries' chunk at this step's noise level
+            if action_feedback:
+                if direct is None:
+                    raise ValueError("action_feedback needs world_model.action_query_layers")
+                velocity = (actions - direct.float()) / sigmas[i]
+            actions = actions + (sigmas[i + 1] - sigmas[i]) * velocity
             if future is not None:
                 video_velocity = self.backbone.unpatchify(wm_outputs.video_velocity.float(), grid)
                 future = future + (sigmas[i + 1] - sigmas[i]) * video_velocity
+        if direct_after_flow:
+            if direct is None:
+                raise ValueError("direct_after_flow needs world_model.action_query_layers")
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                direct = self.backbone(
+                    **wm_inputs,
+                    noisy_actions=actions,
+                    sigma=sigmas[-1].expand(batch_size),
+                    state=state,
+                    noisy_future_latents=future,
+                    action_head=action_head,
+                ).action_direct
 
         if head_names:  # every sampled head's slice from its own run
             batch_size = len(examples)
@@ -533,11 +624,21 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
                 start, end = self.backbone.action_head_slices[name]
                 merged[..., start:end] = actions[run * batch_size : (run + 1) * batch_size, :, start:end]
             actions = merged
+            if direct is not None:
+                merged = torch.full_like(actions, float("nan"))
+                for run, name in enumerate(head_names):
+                    start, end = self.backbone.action_head_slices[name]
+                    merged[..., start:end] = direct[run * batch_size : (run + 1) * batch_size, :, start:end].float()
+                direct = merged
             wm_inputs["vision_latents"] = wm_inputs["vision_latents"][:batch_size]
             future = future[:batch_size] if future is not None else None
 
         normalized_actions = actions.detach().cpu().numpy()
         outputs = {"normalized_actions": normalized_actions}
+        if direct is not None:
+            outputs["flow_actions"] = normalized_actions
+            outputs["direct_actions"] = direct.detach().float().cpu().numpy()
+            normalized_actions = outputs["normalized_actions"] = outputs[f"{self.action_output}_actions"]
         if future is not None and kwargs.get("return_future_video", False):
             # the causal VAE decodes the clip from its first latent frame: [past | observation | future]
             frames = self.backbone.decode_latents(torch.cat([wm_inputs["vision_latents"], future], dim=2))
@@ -613,6 +714,9 @@ class Cosmos3Edge_Policy(Cosmos3EdgeCheckpointMixin, baseframework):
         for name, start, end, _ in self.action_loss_heads:
             error = (outputs["normalized_actions"] - actions)[..., start:end]
             metrics[f"action_rmse_{name}"] = float(np.sqrt(np.mean(error**2)))
+        for kind in ("flow", "direct"):  # world_model.action_query_layers: both chunks
+            if f"{kind}_actions" in outputs:
+                metrics[f"action_rmse_{kind}"] = float(np.sqrt(np.mean((outputs[f"{kind}_actions"] - actions) ** 2)))
         rows = []
         for i in range(len(examples)):
             rows.append(np.concatenate([observed[i], *recorded[i]], axis=1))

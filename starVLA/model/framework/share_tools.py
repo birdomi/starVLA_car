@@ -354,6 +354,15 @@ def read_model_config(pretrained_checkpoint):
     return global_cfg, norm_stats
 
 
+def _restore_key_order(cfg: dict, reference: dict) -> None:
+    """Reorder (in place, recursively) every mapping of cfg whose keys are those of the same mapping in reference."""
+    for key, value in cfg.items():
+        if isinstance(value, dict) and isinstance(reference.get(key), dict):
+            _restore_key_order(value, reference[key])
+            if set(value) == set(reference[key]) and list(value) != list(reference[key]):
+                cfg[key] = {k: value[k] for k in reference[key]}
+
+
 def read_mode_config(pretrained_checkpoint):
     """
     Same as read_model_config (legacy duplicate kept for backward compatibility).
@@ -386,6 +395,11 @@ def read_mode_config(pretrained_checkpoint):
             # Normalise legacy / pre-v0.21 configs to current schema (idempotent).
             apply_config_compat(ocfg)
             global_cfg = OmegaConf.to_container(ocfg, resolve=True)
+            # config.yaml lists keys sorted; the order of e.g. action_heads / state_heads is the layout of the action and
+            # state vectors, so take it from the training's own config.full.yaml where that exists
+            full_yaml = run_dir / "config.full.yaml"
+            if full_yaml.exists():
+                _restore_key_order(global_cfg, OmegaConf.to_container(OmegaConf.load(str(full_yaml))))
         except Exception as e:
             overwatch.error(f"❌ Failed to load YAML config `{config_yaml}`: {e}")
             raise

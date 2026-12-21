@@ -301,14 +301,16 @@ class PolicyNormProcessor:
             self._data_config, stats_for_unnorm, self._state_keys, "state"
         )
 
-        # 5) Build & bind metadata.
+        # 5) Build & bind metadata. The saved statistics hold every key at its width in the data files; a transform
+        # can change a key's width (e.g. SMPLXScale: 178 -> 150), in which case the DataConfig names the stored widths
+        # in `<modality>_stats_key_dims` and the stats are split with those.
         ds_meta = _build_dataset_metadata(
             stats_for_key=stats_for_unnorm,
             embodiment_tag=self._data_config.embodiment_tag,
             action_keys=self._action_keys,
             state_keys=self._state_keys,
-            action_key_dims=self._action_key_dims,
-            state_key_dims=self._state_key_dims,
+            action_key_dims={**self._action_key_dims, **getattr(self._data_config, "action_stats_key_dims", {})},
+            state_key_dims={**self._state_key_dims, **getattr(self._data_config, "state_stats_key_dims", {})},
         )
         self._transform.set_metadata(ds_meta)
         self._transform.eval()  # mark transforms as eval-mode

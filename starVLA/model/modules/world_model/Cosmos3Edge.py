@@ -44,6 +44,7 @@ Key difference from the Cosmos-Predict2 / Wan wrappers:
 
 import json
 import math
+from copy import deepcopy
 from itertools import accumulate
 from typing import List, Optional, Sequence, Tuple
 
@@ -53,6 +54,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from starVLA.model.modules.world_model.canvas import CanvasLayout, compose_canvas
+from starVLA.model.modules.world_model.cosmos3_side import Cosmos3SideChannel
 from starVLA.training.trainer_utils import initialize_overwatch
 
 logger = initialize_overwatch(__name__)
@@ -204,6 +206,37 @@ class Cosmos3BatchedAttnProcessor:
         return attn.to_out(causal_out), attn.to_add_out(full_out)
 
 
+class _ActionQueryLayer(nn.Module):
+    """One decoder layer for action queries: the generation half of a pretrained layer (a copy of its weights) as
+    cross-attention. The queries are the attention's Q; its K / V are the given memory tokens only (no text, and
+    the queries do not see each other)."""
+
+    def __init__(self, layer: nn.Module):
+        super().__init__()
+        attn = layer.self_attn
+        self.heads, self.kv_heads, self.head_dim = attn.num_attention_heads, attn.num_key_value_heads, attn.head_dim
+        self.norm_in = deepcopy(layer.input_layernorm_moe_gen)
+        self.q, self.k, self.v = deepcopy(attn.add_q_proj), deepcopy(attn.add_k_proj), deepcopy(attn.add_v_proj)
+        self.norm_q, self.norm_k = deepcopy(attn.norm_added_q), deepcopy(attn.norm_added_k)
+        self.out = deepcopy(attn.to_add_out)
+        self.norm_mlp = deepcopy(layer.post_attention_layernorm_moe_gen)
+        self.mlp = deepcopy(layer.mlp_moe_gen)
+
+    def forward(self, queries, memory, cos_q, sin_q, cos_m, sin_m):
+        """queries [B, Lq, D], memory [B, Lm, D]; cos / sin [B, L, 1, head_dim] of each. -> queries [B, Lq, D]."""
+        B, Lq, _ = queries.shape
+        Lm = memory.shape[1]
+        q = self.norm_q(self.q(self.norm_in(queries)).view(B, Lq, self.heads, self.head_dim))
+        m = self.norm_in(memory)
+        k = self.norm_k(self.k(m).view(B, Lm, self.kv_heads, self.head_dim))
+        v = self.v(m).view(B, Lm, self.kv_heads, self.head_dim)
+        q = q * cos_q.to(q.dtype) + _rotate_half(q) * sin_q.to(q.dtype)
+        k = k * cos_m.to(k.dtype) + _rotate_half(k) * sin_m.to(k.dtype)
+        out = F.scaled_dot_product_attention(q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), enable_gqa=True)
+        queries = queries + self.out(out.transpose(1, 2).reshape(B, Lq, self.heads * self.head_dim))
+        return queries + self.mlp(self.norm_mlp(queries))
+
+
 class Cosmos3EdgeOutput:
     """Output of :class:`_Cosmos3Edge_Interface.forward`.
 
@@ -216,7 +249,9 @@ class Cosmos3EdgeOutput:
         und_mask: bool [B, L_text], True at real (non-pad) text tokens.
     """
 
-    def __init__(self, action_velocity, vision_hidden, und_hidden, und_mask, video_velocity=None):
+    def __init__(self, action_velocity, vision_hidden, und_hidden, und_mask, video_velocity=None, action_direct=None):
+        # world_model.action_query_layers: the clean action chunk [B, T, action_dim] the action queries predict
+        self.action_direct = action_direct
         self.action_velocity = action_velocity
         # Joint video + action ("policy mode"): flow-matching velocity of the noisy future latents, as patch tokens
         # [B, n_future * hp * wp, p * p * C] (None without future latents).
@@ -300,6 +335,10 @@ class _Cosmos3Edge_Interface(nn.Module):
     Linear (width -> hidden, hidden -> width) instead of the two-layer MLP.
     A ``state_dim`` wider than one native token (> 64) gets its own ``state_encoder`` (one Linear state_dim ->
     hidden) in place of the state row of ``action_proj_in``.
+    ``side_channel`` ({width, action_dim, state_dim}) widens the generation tower by ``width`` new channels that carry
+    the last ``action_dim`` dims of the action and the last ``state_dim`` dims of the state (cosmos3_side.py); the
+    rest of the action is the one ``action_heads`` head. The text tower stays frozen then (its keys / values are
+    cached); with ``train_gen_tower: false`` only the side channel trains, with true the generation tower too.
     """
 
     def __init__(self, config: Optional[dict] = None, **kwargs):
@@ -389,6 +428,11 @@ class _Cosmos3Edge_Interface(nn.Module):
                 f"got {self.view_point!r}"
             )
         self.fps = float(wm_cfg.get("fps", 20.0))
+        # The "fps" of the JSON prompt (the video's frame rate in pretraining); default: fps, as the earlier runs.
+        self.prompt_fps = float(wm_cfg.get("prompt_fps", None) or self.fps)
+        # True: the state token sits at the observation (frame 0) and action i at frame i + 1, as cosmos-framework
+        # packs a `use_state` sample (action_start_frame_offset 0). False (the earlier runs): both one step later.
+        self.state_at_origin = bool(wm_cfg.get("state_at_origin", False))
         self._eos_token_id = self.tokenizer.eos_token_id
         self._start_of_generation_id = self.tokenizer.convert_tokens_to_ids("<|vision_start|>")
         self._prompt_cache = {}
@@ -397,11 +441,45 @@ class _Cosmos3Edge_Interface(nn.Module):
 
         # ---- action / state projections ----
         am_cfg = config.framework.get("action_model", None) or {}
-        action_dim = int(am_cfg.get("action_dim", self.max_action_dim))
+        # side_channel: the last side action / state dims go through the side channel, the rest as usual
+        side_cfg = dict(am_cfg.get("side_channel", None) or {})
+        side_action_dim, side_state_dim = int(side_cfg.get("action_dim", 0)), int(side_cfg.get("state_dim", 0))
+        action_dim = int(am_cfg.get("action_dim", self.max_action_dim)) - side_action_dim
         self.action_group_dims = tuple(am_cfg.get("action_group_dims", ()))
         head_dims = dict(am_cfg.get("action_heads", None) or {})
         if head_dims and self.action_group_dims:
             raise ValueError("action_heads (one action token per step) and action_group_dims exclude each other")
+        # world_model.action_extra_layers: N decoder layers past the last pretrained one (each a copy of it), for the
+        # action tokens. The video velocity is still read after the pretrained depth (layer 28, unchanged); every token
+        # goes on through the new layers (the action tokens keep attending to the video / state / text there) and the
+        # action decoder reads the last one. The new layers' frozen text-tower halves are the base model's again at load.
+        self.video_depth = len(self.transformer.layers)
+        extra_layers = int(wm_cfg.get("action_extra_layers", 0) or 0)
+        if extra_layers:
+            if extra_layers < 0 or side_cfg:
+                raise ValueError("action_extra_layers must be positive and excludes action_model.side_channel")
+            last = self.transformer.layers[-1]
+            self.transformer.layers.extend(deepcopy(last) for _ in range(extra_layers))
+            self.transformer.register_to_config(num_hidden_layers=len(self.transformer.layers))
+            logger.info(f"{extra_layers} action layers after the {self.video_depth} pretrained ones (copies of the "
+                        f"last): video read at layer {self.video_depth}, actions at {len(self.transformer.layers)}")
+        # world_model.action_query_layers: N cross-attention layers past the pretrained ones (each the generation half
+        # of the last one, copied). The 28 layers denoise the video and the actions as without them (both velocities
+        # read at layer 28); one learned query per action step then reads their video / state / action tokens of
+        # layer 28 (the K / V of every query layer; no text) and the query decoder gives the clean action directly.
+        self.action_query_layers, self.action_query_decoders = None, None
+        query_layers = int(wm_cfg.get("action_query_layers", 0) or 0)
+        if query_layers:
+            if extra_layers or side_cfg or not head_dims or query_layers < 0:
+                raise ValueError("action_query_layers needs action_model.action_heads and excludes action_extra_layers "
+                                 "and action_model.side_channel")
+            last = self.transformer.layers[-1]
+            self.action_query_layers = nn.ModuleList(_ActionQueryLayer(last) for _ in range(query_layers))
+            # one learned query per action step (they also differ by their rotary positions)
+            self.action_query = nn.Parameter(torch.randn(int(am_cfg.action_horizon), int(tcfg.hidden_size)) * 0.02)
+            self.action_query_norm = deepcopy(self.transformer.norm_moe_gen)
+            logger.info(f"{query_layers} action query layers after the {self.video_depth} pretrained ones: the "
+                        f"queries attend to the video / state / action tokens of layer {self.video_depth}")
         num_groups = 1 if head_dims else math.ceil(action_dim / self.max_action_dim)
         if self.action_group_dims:
             if sum(self.action_group_dims) != action_dim or any(
@@ -450,15 +528,31 @@ class _Cosmos3Edge_Interface(nn.Module):
 
             self.action_encoders = nn.ModuleDict({name: mlp(width, hidden) for name, width in head_dims.items()})
             self.action_decoders = nn.ModuleDict({name: mlp(hidden, width) for name, width in head_dims.items()})
+            if self.action_query_layers is not None:
+                self.action_query_decoders = nn.ModuleDict({name: mlp(hidden, width) for name, width in head_dims.items()})
             bounds = list(accumulate((0, *widths)))
             self.action_head_slices = {name: (bounds[i], bounds[i + 1]) for i, name in enumerate(head_dims)}
             self._scale_action_encoders()
             logger.info(f"{action_dim}-D actions -> 1 token per step, an encoder and a decoder per head {head_dims} "
                         f"({head_layers})")
 
+        # action_model.state_heads ({head name: width}, the action_heads' names in their order, widths summing to
+        # state_dim): the state vector holds one slice per head and a sample's state token is its own head's slice
+        # (e.g. [SMPL-X | the benchmark's state] for heads [SMPL-X | reference pose]). A slice wider than one native
+        # token goes through state_encoder (at most one such head), the others through the state row.
+        self.state_head_widths = None
+        state_dim = int(am_cfg.get("state_dim", 0) or 0) - side_state_dim
+        state_heads = dict(am_cfg.get("state_heads", None) or {})
+        if state_heads:
+            wide = [width for width in state_heads.values() if width > self.max_action_dim]
+            if list(state_heads) != list(head_dims) or sum(state_heads.values()) != state_dim or side_cfg or len(wide) > 1:
+                raise ValueError("state_heads must name the action_heads in their order, sum to state_dim and have at "
+                                 "most one slice wider than a native token (no side_channel)")
+            self.state_head_widths = list(state_heads.values())
+            state_dim = wide[0] if wide else 0
+            logger.info(f"state per head {state_heads}: each sample's state token from its own head's slice")
         # A state wider than one native token: its own linear encoder (state_dim -> hidden) instead of the state row.
         self.state_encoder = None
-        state_dim = int(am_cfg.get("state_dim", 0) or 0)
         if am_cfg.get("use_state", True) and state_dim > self.max_action_dim:
             self.state_encoder = nn.Linear(state_dim, int(tcfg.hidden_size))
             nn.init.zeros_(self.state_encoder.bias)
@@ -482,6 +576,10 @@ class _Cosmos3Edge_Interface(nn.Module):
             self.action_encoders.requires_grad_(train_gen)
             self.action_decoders.requires_grad_(train_gen)
             self.transformer.action_proj_out.requires_grad_(False)  # not used: the decoders read the action tokens
+        if self.action_query_layers is not None:
+            self.action_query.requires_grad_(train_gen)
+            for module in (self.action_query_layers, self.action_query_norm, self.action_query_decoders):
+                module.requires_grad_(train_gen)
         # The video output head is only trained for joint video + action denoising.
         self.predict_future_video = bool(wm_cfg.get("predict_future_video", False))
         self.past_frames = int(wm_cfg.get("past_frames", 0))
@@ -495,6 +593,23 @@ class _Cosmos3Edge_Interface(nn.Module):
         # train_video_head: false keeps the base model's head (e.g. joint video inference with an action-only checkpoint).
         self.transformer.proj_out.requires_grad_(bool(wm_cfg.get("train_video_head", self.predict_future_video)) and train_gen)
         self.gradient_checkpointing = bool(wm_cfg.get("gradient_checkpointing", False))
+
+        # Side channel: the generation tower widened by new blocks (cosmos3_side.py); the pretrained part trains with
+        # train_gen_tower, the text tower never (its keys / values are cached)
+        self.side = None
+        if side_cfg:
+            if train_und or len(head_dims) != 1 or side_action_dim <= 0:
+                raise ValueError(
+                    "action_model.side_channel needs the text tower frozen (world_model.train_und_tower: false), exactly "
+                    "one action_heads head for the rest of the action, and side_channel.action_dim > 0"
+                )
+            self.side = Cosmos3SideChannel(self.transformer, int(side_cfg.get("width", 256)), side_action_dim, side_state_dim)
+            self._text_kv = {}  # the frozen text tower: every prompt's keys / values are computed once, also in training
+            logger.info(
+                f"side channel: {self.side.width} channels next to the {tcfg.hidden_size} of the generation tower, "
+                f"action {action_dim} (head) + {side_action_dim} (side), state {state_dim} + {side_state_dim}; "
+                f"{sum(p.numel() for p in self.side.parameters()) / 1e6:.1f} M trainable parameters"
+            )
 
     def train(self, mode: bool = True):
         super().train(mode)
@@ -611,7 +726,7 @@ class _Cosmos3Edge_Interface(nn.Module):
             "cinematography": {"framing": COSMOS3_VIEWPOINT_TEMPLATES[view_point]},
             "actions": [{"time": f"0:00-{minutes}:{seconds:02d}", "description": desc}],
             "duration": f"{int(duration_seconds)}s",
-            "fps": float(self.fps),
+            "fps": float(self.prompt_fps),
             "resolution": {"H": int(height), "W": int(width)},
             "aspect_ratio": aspect_ratio,
         }
@@ -791,7 +906,8 @@ class _Cosmos3Edge_Interface(nn.Module):
         segments = [text_ids, vis_ids]
         num_frames = num_state_tokens + num_action_steps
         if num_frames > 0:
-            frame = torch.arange(num_frames, device=device, dtype=torch.float32) + 1.0  # start_frame_offset=1
+            start = 0.0 if (self.state_at_origin and num_state_tokens) else 1.0  # start_frame_offset
+            frame = torch.arange(num_frames, device=device, dtype=torch.float32) + start
             frame = torch.cat([frame[:num_state_tokens], frame[num_state_tokens:].repeat(num_action_groups)])
             if tcfg.enable_fps_modulation and num_frames > 1:
                 base_tps = float(tcfg.base_fps) / self.vae_scale_factor_temporal
@@ -962,7 +1078,8 @@ class _Cosmos3Edge_Interface(nn.Module):
                         f"prompt not in the text K/V cache ({len(self._text_kv)} cached) and the text tower was "
                         "dropped: use one of the cached instructions"
                     )
-                entry = self._compute_text_kv(input_ids[b : b + 1, :n], dtype)
+                with torch.no_grad():  # the text tower is frozen whenever the cache is used
+                    entry = self._compute_text_kv(input_ids[b : b + 1, :n], dtype)
                 self._text_kv[key] = entry
             rows.append(entry)
         Lu = input_ids.shape[1]
@@ -1037,6 +1154,10 @@ class _Cosmos3Edge_Interface(nn.Module):
             :class:`Cosmos3EdgeOutput`. ``action_velocity`` approximates
             ``noise - x0`` on the first ``action_dim`` channels.
         """
+        if self.side is not None:
+            return self._forward_side(
+                input_ids, und_mask, vision_latents, noisy_actions, sigma, state, state_mask, noisy_future_latents
+            )
         tr = self.transformer
         B = input_ids.shape[0]
         device = input_ids.device
@@ -1068,7 +1189,18 @@ class _Cosmos3Edge_Interface(nn.Module):
 
         proj_dtype = tr.action_proj_in.fc.weight.dtype
         num_state_tokens = 0
-        if state is not None and self.state_encoder is not None:
+        if state is not None and self.state_head_widths is not None:  # each sample's own head's slice of the state
+            if action_head is None:
+                raise ValueError("state_heads needs `action_head`")
+            tokens = []
+            for part in state.reshape(B, 1, -1).split(self.state_head_widths, dim=-1):
+                if part.shape[-1] > self.max_action_dim:
+                    tokens.append(self.state_encoder(part.to(self.state_encoder.weight.dtype)).to(proj_dtype))
+                else:
+                    domain = torch.full((B,), self.state_domain_id, device=device, dtype=torch.long)
+                    tokens.append(tr.action_proj_in(self._pad_to_action_dim(part).to(proj_dtype), domain))
+            state_token = torch.stack(tokens)[action_head.to(device), torch.arange(B, device=device)]
+        elif state is not None and self.state_encoder is not None:
             state_token = self.state_encoder(state.reshape(B, 1, -1).to(self.state_encoder.weight.dtype)).to(proj_dtype)
         elif state is not None:
             state = self._pad_to_action_dim(state.reshape(B, 1, -1)).to(proj_dtype)
@@ -1125,21 +1257,42 @@ class _Cosmos3Edge_Interface(nn.Module):
         rotary_emb = (cos[:, :Lu], sin[:, :Lu], cos[:, Lu:], sin[:, Lu:], key_mask)
 
         # ---- decoder stack ----
+        use_checkpoint = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
         if use_text_kv:
             text_k, text_v = self._text_kv_for(input_ids, und_mask, gen_seq.dtype)
             for i, layer in enumerate(tr.layers):
                 gen_seq = self._gen_layer(layer, gen_seq, text_k[i], text_v[i], cos[:, Lu:], sin[:, Lu:], key_mask)
+                if i + 1 == self.video_depth:
+                    video_seq = gen_seq[:, :num_vision]  # [B, N_video, 2048] at the pretrained depth
             und_out = None
         else:
-            use_checkpoint = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
-            for layer in tr.layers:
+            for i, layer in enumerate(tr.layers):
                 if use_checkpoint:
                     und_seq, gen_seq = torch.utils.checkpoint.checkpoint(
                         layer, und_seq, gen_seq, rotary_emb, use_reentrant=False
                     )
                 else:
                     und_seq, gen_seq = layer(und_seq, gen_seq, rotary_emb)
+                if i + 1 == self.video_depth:
+                    video_seq = gen_seq[:, :num_vision]  # [B, N_video, 2048] at the pretrained depth
             und_out = tr.norm(und_seq)
+        action_direct = None
+        if self.action_query_layers is not None:
+            cos_m, sin_m = cos[:, Lu:], sin[:, Lu:]  # the queries sit at their action tokens' positions
+            cos_q, sin_q = cos_m[:, num_vision + num_state_tokens :], sin_m[:, num_vision + num_state_tokens :]
+            if num_action_steps != self.action_query.shape[0]:
+                raise ValueError(f"{self.action_query.shape[0]} action queries for {num_action_steps} action steps")
+            queries = (self.action_query.unsqueeze(0) + tr.action_modality_embed).to(gen_seq.dtype)
+            queries = queries.expand(B, -1, -1)
+            for layer in self.action_query_layers:
+                if use_checkpoint:
+                    queries = torch.utils.checkpoint.checkpoint(
+                        layer, queries, gen_seq, cos_q, sin_q, cos_m, sin_m, use_reentrant=False)
+                else:
+                    queries = layer(queries, gen_seq, cos_q, sin_q, cos_m, sin_m)
+            query_dtype = next(self.action_query_decoders.parameters()).dtype
+            hidden = self.action_query_norm(queries).to(query_dtype)
+            action_direct = torch.cat([decoder(hidden) for decoder in self.action_query_decoders.values()], dim=-1)
         gen_out = tr.norm_moe_gen(gen_seq)
 
         action_hidden = gen_out[:, num_vision + num_state_tokens :]
@@ -1153,14 +1306,106 @@ class _Cosmos3Edge_Interface(nn.Module):
                 group_hidden = action_hidden[:, g * num_action_steps : (g + 1) * num_action_steps]
                 velocities.append(tr.action_proj_out(group_hidden, domain)[..., : end - start])
         action_velocity = torch.cat(velocities, dim=-1)
+        # the video at the pretrained depth (the same tensor as gen_out[:, :num_vision] without action_extra_layers)
+        vision_out = tr.norm_moe_gen(video_seq) if len(tr.layers) > self.video_depth else gen_out[:, :num_vision]
         video_velocity = None
         if noisy_future_latents is not None:
-            video_velocity = tr.proj_out(gen_out[:, num_cond_vision:num_vision])
+            video_velocity = tr.proj_out(vision_out[:, num_cond_vision:])
 
         return Cosmos3EdgeOutput(
             action_velocity=action_velocity,
-            vision_hidden=gen_out[:, :num_vision],
+            vision_hidden=vision_out,
             und_hidden=und_out,
+            und_mask=und_mask,
+            video_velocity=video_velocity,
+            action_direct=action_direct,
+        )
+
+
+    def _forward_side(self, input_ids, und_mask, vision_latents, noisy_actions, sigma, state, state_mask,
+                      noisy_future_latents) -> Cosmos3EdgeOutput:
+        """:meth:`forward` with the side channel: every generation token is [pretrained D | side W] (cosmos3_side.py).
+        The action is [head slice | side slice] and the state [head state | side state]; ``action_velocity`` is the
+        head's velocity followed by the side's. The text keys / values come from the per-prompt cache."""
+        tr, side = self.transformer, self.side
+        B = input_ids.shape[0]
+        device = input_ids.device
+        if state_mask is not None:
+            raise ValueError("state dropout is not supported with the side channel")
+        time_dtype = next(tr.time_embedder.parameters()).dtype
+        timesteps = sigma.reshape(B).float() * 1000.0 * tr.config.timestep_scale
+        time_embeds = tr.time_embedder(tr.time_proj(timesteps).to(time_dtype))
+
+        # ---- vision: as in forward; their side channels start at 0 ----
+        num_cond_vision = vision_latents.shape[2] * (vision_latents.shape[3] // self.patch_size) * (vision_latents.shape[4] // self.patch_size)
+        num_past_latents = vision_latents.shape[2] - 1
+        if noisy_future_latents is not None:
+            vision_latents = torch.cat([vision_latents, noisy_future_latents.to(vision_latents.dtype)], dim=2)
+        vision_tokens, grid = self._patchify(vision_latents)
+        vision_in = tr.proj_in(vision_tokens.to(tr.proj_in.weight.dtype))
+        if noisy_future_latents is not None:
+            is_noisy = torch.zeros(1, vision_in.shape[1], 1, device=device, dtype=vision_in.dtype)
+            is_noisy[:, num_cond_vision:] = 1
+            vision_in = vision_in + is_noisy * time_embeds.to(vision_in.dtype).unsqueeze(1)
+        num_vision = vision_tokens.shape[1]
+        gen_parts = [vision_in]
+        side_parts = [vision_in.new_zeros(B, num_vision, side.width)]
+
+        # ---- state: [head state -> its token | side state -> side.state_encoder] ----
+        num_state_tokens = 0
+        if state is not None:
+            state = state.reshape(B, -1)
+            main_state = state[:, : state.shape[1] - side.state_dim]
+            if self.state_encoder is not None:
+                state_token = self.state_encoder(main_state.unsqueeze(1).to(self.state_encoder.weight.dtype))
+            else:
+                domain = torch.full((B,), self.state_domain_id, device=device, dtype=torch.long)
+                state_token = tr.action_proj_in(self._pad_to_action_dim(main_state.unsqueeze(1)).to(tr.action_proj_in.fc.weight.dtype), domain)
+            gen_parts.append(state_token + tr.action_modality_embed)
+            side_state = side.state_encoder(state[:, state.shape[1] - side.state_dim :].unsqueeze(1)) if side.state_encoder is not None else None
+            side_parts.append(side_state if side_state is not None else vision_in.new_zeros(B, 1, side.width))
+            num_state_tokens = 1
+
+        # ---- actions: [head slice -> the head's encoder | side slice -> side.action_encoder], one token per step ----
+        encoder = next(iter(self.action_encoders.values()))
+        decoder = next(iter(self.action_decoders.values()))
+        head_dtype = next(self.action_encoders.parameters()).dtype
+        main_actions, side_actions = noisy_actions[..., : -side.action_dim], noisy_actions[..., -side.action_dim :]
+        num_action_steps = noisy_actions.shape[1]
+        action_tokens = encoder(main_actions.to(head_dtype)) + tr.action_modality_embed
+        gen_parts.append(action_tokens + time_embeds.to(action_tokens.dtype).unsqueeze(1))
+        side_parts.append(side.action_encoder(side_actions) + side.modality_embed + side.time_proj(time_embeds).unsqueeze(1))
+
+        dtype = gen_parts[0].dtype
+        gen_seq = torch.cat([part.to(dtype) for part in gen_parts], dim=1)
+        side_seq = torch.cat([part.to(dtype) for part in side_parts], dim=1)
+
+        position_ids = self._position_ids(und_mask, grid, num_state_tokens, num_action_steps, 1, num_past_latents)
+        cos, sin = tr.rotary_emb(position_ids=position_ids, device=device, dtype=torch.float32)
+        Lu = input_ids.shape[1]
+        cos_gen, sin_gen = cos[:, Lu:].unsqueeze(2), sin[:, Lu:].unsqueeze(2)
+        key_mask = None if bool(und_mask.all()) else und_mask
+        text_k, text_v = self._text_kv_for(input_ids, und_mask, dtype)
+
+        use_checkpoint = self.gradient_checkpointing and self.training and torch.is_grad_enabled()
+        for i, layer in enumerate(tr.layers):
+            args = (layer, side.layers[i], gen_seq, side_seq, text_k[i], text_v[i], cos_gen, sin_gen, key_mask)
+            if use_checkpoint:
+                gen_seq, side_seq = torch.utils.checkpoint.checkpoint(side.layer_forward, *args, use_reentrant=False)
+            else:
+                gen_seq, side_seq = side.layer_forward(*args)
+        gen_out, side_out = tr.norm_moe_gen(gen_seq), side.final_norm(side_seq)
+
+        action_hidden = gen_out[:, num_vision + num_state_tokens :]
+        head_velocity = decoder(action_hidden.to(head_dtype))
+        side_velocity = side.action_decoder(torch.cat([action_hidden, side_out[:, num_vision + num_state_tokens :]], dim=-1))
+        video_velocity = None
+        if noisy_future_latents is not None:
+            video_velocity = tr.proj_out(gen_out[:, num_cond_vision:num_vision])
+        return Cosmos3EdgeOutput(
+            action_velocity=torch.cat([head_velocity.float(), side_velocity.float()], dim=-1),
+            vision_hidden=gen_out[:, :num_vision],
+            und_hidden=None,
             und_mask=und_mask,
             video_velocity=video_velocity,
         )

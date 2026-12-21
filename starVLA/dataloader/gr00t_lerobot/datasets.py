@@ -1708,7 +1708,44 @@ class LeRobotSingleDataset(Dataset):
             sample["action_valid"] = inside(self.delta_indices[self.modality_keys["action"][0]])
             sample["frame_valid"] = np.concatenate([inside(self.delta_indices[k]) for k in self.modality_keys["video"]])
 
+        # Quality weight of the sample's action loss (datasets.<split>.sample_weights: a JSON file, see
+        # examples/simBenchmarks/HumanoidDojo/quality_weights.py): the episode weight times the mean step factor over
+        # the action chunk. Off by default; episodes the file does not list weigh 1.
+        if (
+            self.data_cfg is not None
+            and self.data_cfg.get("sample_weights", None)
+            and trajectory_id is not None
+        ):
+            sample["loss_weight"] = np.float32(self._quality_weight(int(trajectory_id), int(base_index)))
+
         return sample
+
+    def _quality_weight(self, trajectory_id: int, base_index: int) -> float:
+        if not hasattr(self, "_quality_table"):
+            import json as _json
+
+            table = _json.loads(Path(self.data_cfg["sample_weights"]).read_text())["datasets"]
+            path = str(self._dataset_path).rstrip("/")
+            keys = [k for k in table if path.endswith("/" + k.strip("/"))]  # "<task>/<split>" of this dataset
+            if len(keys) > 1:
+                raise ValueError(f"sample_weights: {keys} all match {path}")
+            self._quality_table = table[keys[0]] if keys else {}
+            self._quality_steps = {}
+        entry = self._quality_table.get(str(trajectory_id))
+        if entry is None:
+            return 1.0
+        deltas = self.delta_indices[self.modality_keys["action"][0]]
+        if entry["steps"]:
+            if trajectory_id not in self._quality_steps:
+                length = int(self.trajectory_lengths[self.get_trajectory_index(trajectory_id)])
+                factor = np.ones(length, dtype=np.float32)
+                for start, end, f in entry["steps"]:
+                    factor[int(start):int(end)] = np.minimum(factor[int(start):int(end)], float(f))
+                self._quality_steps[trajectory_id] = factor
+            factor = self._quality_steps[trajectory_id]
+            idx = np.clip(base_index + np.asarray(deltas, dtype=np.int64), 0, len(factor) - 1)
+            return float(entry["w"]) * float(factor[idx].mean())
+        return float(entry["w"])
 
     def get_step_data(self, trajectory_id: int, base_index: int) -> dict:
         """Get the RAW data for a single step in a trajectory. No transforms are applied.

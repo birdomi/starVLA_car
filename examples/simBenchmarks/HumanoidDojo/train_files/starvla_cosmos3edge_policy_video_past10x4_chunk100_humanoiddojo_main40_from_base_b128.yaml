@@ -1,0 +1,107 @@
+# Cosmos3EdgePolicy on the 40 HumanoidDojo Main tasks at once (dataset v1.0, 50 Hz views, all 50 demonstrations of
+# each task, as the paper; nothing held out), started from the released Cosmos3-Edge weights (no init_checkpoint), batch 128: the
+# paper's setting (arXiv 2612.11989: all tasks jointly, 40000 steps, batch 128). One model, the task is told by the
+# instruction only. Everything else as _from_ha_b300s40k (HumanoidArena init, batch 64, 48 demonstrations), its
+# comparison. The val_data episodes (24, 49 of each task) are now trained on: its numbers measure fit, not held-out error.
+#   observation: head camera, 4 past frames (t-40 .. t-10) + the current one, 46-D state as one token, instruction
+#   output: one action token per control step, 100 steps (2.0 s at 50 Hz) of the 78-D action (SONIC motion token 64,
+#           Dex3 hand targets 14) through one new linear encoder 78 -> 2048 and decoder 2048 -> 78 (action_heads,
+#           head_layers linear); 4 future frames (t+10 .. t+40) are denoised with it
+# Frames are 10 steps apart because HumanoidDojo's evaluator replans every 10 steps.
+# Fresh: the action / state projection rows 30 / 31 (row 31 takes the 46-D state) and the 78-D heads; the rest is the
+# release. Batch 32 per GPU (global 128) with gradient checkpointing, 40000 steps = 5.12M samples (~1.6 passes over 3.13M frames).
+# Closed-loop evaluation: eval_files/starvla_dojo (evaluate.py adapter).
+run_id: starvla_cosmos3edge_policy_video_past10x4_chunk100_humanoiddojo_main40_from_base_40k_b128
+run_root_dir: /mnt/DATA3/yyg/checkpoints   # /mnt/DATA2 is 95% full
+seed: 42
+wandb_entity: ryk9012-gwangju-institute-of-science-and-technology
+wandb_project: starVLA_humanoiddojo
+is_debug: false
+version_id: "0.21"
+
+framework:
+  name: Cosmos3EdgePolicy
+  world_model:
+    base_wm: playground/Pretrained_models/nvidia/Cosmos3-Edge
+    image_size: [256, 320]    # [H, W]: the 480 x 640 camera at its 4:3 ratio; one token per 32 x 32 pixels = 80 per latent frame
+    view_layout: horizontal
+    view_point: ego_view      # head camera
+    prompt_format: json
+    fps: 50                   # control rate of the action chunk
+    train_und_tower: false
+    train_gen_tower: true
+    gradient_checkpointing: true    # batch 32 per GPU
+    action_domain_id: 30
+    state_domain_id: 31     # the 46-D state enters through this projection row
+    action_head_init: fresh   # rows 30 / 31 are unused by the release: re-initialise them
+    predict_future_video: true
+    past_frames: 4            # t-40, -30, -20, -10
+    future_frames: 4          # t+10, +20, +30, +40
+    video_fps: 5.0            # = fps / 10
+    video_loss_weight: 1.0
+    eval_samples: 4
+  action_model:
+    action_dim: 78
+    action_heads: {dojo: 78}  # one token per step
+    head_layers: linear
+    state_dim: 46
+    action_horizon: 100     # 2.0 s at 50 Hz
+    use_state: true
+    repeated_diffusion_steps: 1
+    noise_shift: 3.0
+    num_inference_timesteps: 4
+
+datasets:
+  vla_data:
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data   # prepare_humanoiddojo.py --dst .../humanoiddojo-main-50hz
+    data_mix: humanoiddojo_main_all   # train + val copies, 48 : 2 per task
+    emit_frame_meta: true   # frame_offsets: the framework splits the 9 images into past / observation / future
+    color_jitter: {brightness: 0.4, contrast: 0.4, saturation: 0.4, hue: 0.05}   # one draw for all 9 images
+    lerobot_version: v2.0   # the v2.1 export has the v2.0 layout (+ episodes_stats.jsonl)
+    action_mode: abs
+    sequential_step_sampling: false
+    per_device_batch_size: 32   # 32 x 4 GPUs = global 128
+    load_all_data_for_training: true
+    obs_image_size: [320, 256]   # (W, H) = world_model.image_size
+    delete_pause_frame: false
+    video_backend: torchcodec_cuda
+    multiprocessing_context: spawn   # torchcodec_cuda cannot init CUDA in forked workers
+    num_workers: 8
+    prefetch_factor: 4
+    in_order: false
+  val_data:   # fixed validation examples for trainer_eval_hook (main process, CPU decoding, training statistics)
+    dataset_py: lerobot_datasets
+    include_state: true
+    data_root_dir: /mnt/DATA3/yyg/data
+    data_mix: humanoiddojo_main_val   # episodes 24, 49 of each task (in the training mix here)
+    emit_frame_meta: true
+    lerobot_version: v2.0
+    action_mode: abs
+    obs_image_size: [320, 256]
+    video_backend: torchcodec
+
+trainer:
+  max_train_steps: 40000    # 5.12M samples, the paper's 40000 steps at batch 128
+  num_warmup_steps: 1000
+  save_interval: 10000
+  eval_interval: 1000
+  learning_rate:
+    base: 5.0e-05
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.01
+  freeze_modules: ""
+  loss_scale:
+    vla: 1.0
+    vlm: 0.1
+  max_grad_norm: 1.0
+  logging_frequency: 10
+  gradient_clipping: 1.0
+  gradient_accumulation_steps: 1
+  optimizer:
+    name: AdamW
+    betas: [0.9, 0.95]
+    eps: 1.0e-08
+    weight_decay: 0.0
