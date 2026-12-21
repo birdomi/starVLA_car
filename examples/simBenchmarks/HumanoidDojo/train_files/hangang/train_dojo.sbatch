@@ -3,8 +3,8 @@
 # Submit from the repo root (/scratch/x3935a04/starVLA_dojo):
 #   main run (2 nodes, 24 h):
 #     (sbatch) examples/simBenchmarks/HumanoidDojo/train_files/hangang/train_dojo.sbatch <yaml> [--key value ...]
-#   first time: data preparation + a 20-step smoke test on one node:
-#     (sbatch) --nodes=1 -t 01:30:00 --export=ALL,PREP=1,SMOKE=1 \
+#   first time: data preparation + a 20-step smoke test (as many nodes as the main run, to test NCCL across them):
+#     (sbatch) -t 01:00:00 --export=ALL,PREP=1,SMOKE=1 \
 #       examples/simBenchmarks/HumanoidDojo/train_files/hangang/train_dojo.sbatch <yaml>
 # PREP=1: download the dataset's 50 Hz Main episodes (HumanoidLab/HumanoidDojo at the v1.0 revision, 4240 files,
 # 8.4 GB) to /appsdata/x3935a04/datasets/humanoiddojo unless there, then write the train / val copies
@@ -73,7 +73,12 @@ if [ "${SMOKE:-0}" = 1 ]; then
 --trainer.logging_frequency 1 --trainer.is_resume false ${EXTRA}"
 fi
 if [ "${SLURM_NNODES}" -gt 1 ]; then
+  # as the 8-node mem_pretrain job: the aws-ofi-nccl module's Libfabric (cxi) plugin across nodes
   export NCCL_NET="AWS Libfabric" FI_PROVIDER=cxi NCCL_IB_DISABLE=1 NCCL_PROTO=^LL128
+else
+  # one node: the module's NCCL_NET=AWS Libfabric fails ("Failed to initialize any NET plugin", job 1461154); no plugin
+  unset NCCL_NET
+  export NCCL_NET_PLUGIN=none
 fi
 export MASTER_ADDR=$(scontrol show hostnames "$SLURM_JOB_NODELIST" | head -n1)
 export MASTER_PORT=$((20000 + SLURM_JOB_ID % 20000))
